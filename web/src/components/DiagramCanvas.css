@@ -1,0 +1,213 @@
+.canvas-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-app);
+  position: relative;
+}
+
+.canvas-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(17, 24, 39, 0.72);
+  flex-wrap: wrap;
+}
+
+.view-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.view-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.view-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 360px;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.swatch.added {
+  background: #22c55e;
+}
+
+.swatch.modified {
+  background: #f59e0b;
+}
+
+.swatch.intent {
+  border: 1.5px dashed #f43f5e;
+  background: transparent;
+}
+
+.mode-switch,
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-switch button,
+.zoom-controls button {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mode-switch button.active,
+.zoom-controls button:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.zoom-pct {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 0 4px;
+  min-width: 40px;
+  text-align: center;
+}
+
+.svg-viewport,
+.native-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.svg-viewport {
+  cursor: grab;
+  user-select: none;
+}
+
+.svg-viewport.dragging {
+  cursor: grabbing;
+}
+
+.loading-wc {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.node-group,
+.edge-group,
+.seq-actor {
+  cursor: pointer;
+  transition: opacity 0.2s ease;
+}
+
+.dimmed {
+  opacity: 0.16;
+}
+
+.group-title {
+  fill: #e2e8f0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.group-tech {
+  fill: #94a3b8;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.node-title {
+  fill: #f8fafc;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.node-tech {
+  fill: #94a3b8;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.badge-text {
+  fill: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.drill-text {
+  fill: #93c5fd;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.edge-label {
+  fill: #cbd5e1;
+  font-size: 11px;
+}
+
+.focus-ring {
+  animation: pulseRing 1.6s ease-in-out infinite;
+}
+
+@keyframes pulseRing {
+  0%, 100% {
+    stroke-opacity: 1;
+  }
+  50% {
+    stroke-opacity: 0.35;
+  }
+}

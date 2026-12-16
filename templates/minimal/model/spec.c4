@@ -1,0 +1,61 @@
+specification {
+  element actor {
+    style {
+      shape person
+      color slate
+    }
+  }
+
+  element system {
+    style {
+      shape rectangle
+      color indigo
+    }
+  }
+
+  element container {
+    style {
+      shape rectangle
+      color primary
+    }
+  }
+
+  element component {
+    style {
+      shape rectangle
+      color sky
+    }
+  }
+
+  element storage {
+    style {
+      shape cylinder
+      color muted
+    }
+  }
+
+  element backend {
+    style {
+      shape rectangle
+      color secondary
+    }
+  }
+
+  relationship http
+  relationship ipc
+  relationship compute
+  relationship io
+  relationship stream
+
+  tag added {
+    color #16a34a
+  }
+
+  tag modified {
+    color #d97706
+  }
+
+  tag needs-intent {
+    color #e11d48
+  }
+}

@@ -1,0 +1,15 @@
+model {
+  user = actor 'User / Operator' {
+    description 'Interacts with the system'
+  }
+
+  system_core = system 'Starter System' {
+    description 'Minimal starter architecture placeholder; replace during bootstrap sync'
+
+    primary_service = container 'Primary Service' {
+      description 'Initial placeholder container'
+    }
+  }
+
+  user -> system_core.primary_service 'Uses'
+}

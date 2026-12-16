@@ -1,0 +1,47 @@
+views {
+  view index {
+    title 'System Landscape'
+    description 'High-level C4 context and container architecture'
+
+    include
+      *,
+      system_core.*
+
+    style element.tag = #added {
+      color green
+    }
+
+    style element.tag = #modified {
+      color amber
+    }
+
+    style element.tag = #needs-intent {
+      border dashed
+    }
+
+    autoLayout TopBottom
+  }
+
+  view recent_changes {
+    title 'Latest Architectural Changes'
+    description 'Filtered view highlighting #added and #modified elements and relationships'
+
+    include
+      * where tag is #added or tag is #modified,
+      * <-> * where tag is #added or tag is #modified
+
+    style element.tag = #added {
+      color green
+    }
+
+    style element.tag = #modified {
+      color amber
+    }
+
+    style element.tag = #needs-intent {
+      border dashed
+    }
+
+    autoLayout LeftRight
+  }
+}
