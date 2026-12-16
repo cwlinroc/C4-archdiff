@@ -76,6 +76,8 @@ export const RunStateSchema = z.object({
   finishedAt: z.string().nullable().default(null),
   hashes: z
     .object({
+      planHash: z.string().min(1).optional(),
+      startingModelHash: z.string().min(1).optional(),
       modelHash: z.string().min(1),
       reportHash: z.string().min(1),
       stagedExportHash: z.string().min(1)

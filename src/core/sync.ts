@@ -10,9 +10,11 @@ import {
   type CheckDiagnostic,
   type DocStatusSummary,
   type EvidenceRef,
+  type ExitCode,
   type PlannedDocInput,
   type PlannedRepoInput,
   type RepoStatusSummary,
+  type RunHistoryEntry,
   type RunPlan,
   type RunState,
   type WorkspaceStatus
@@ -20,17 +22,21 @@ import {
 import { scanDocs, snapshotDocToRun } from './docs.js';
 import { ArchdiffError } from './errors.js';
 import {
+  disambiguateCommitPrefix,
   gitObjectExists,
+  isAncestor,
   listTreeAtSha,
   probeRepo,
   readDiffPatch,
   readFileAtSha,
-  verifyGitRoot
+  verifyGitRoot,
+  type RepoProbeResult
 } from './git.js';
 import { ensureModelCache, exportModelJson, resolveLikec4Bin, validateModel } from './likec4.js';
 import { mapFilesWithRules } from './mapping.js';
 import { lintModelAndBrief, loadExportedModel } from './model-diff.js';
 import {
+  atomicWriteFile,
   atomicWriteJson,
   readConfig,
   readLocalState,
@@ -55,7 +61,10 @@ function getRunStatePath(workspaceRoot: string, runId: string): string {
   return path.join(getRunDir(workspaceRoot, runId), 'state.json');
 }
 
-export function readRunPlan(workspaceRoot: string, runId: string): RunPlan {
+export function readRunPlanWithHash(
+  workspaceRoot: string,
+  runId: string
+): { plan: RunPlan; sha256: string } {
   const planPath = getRunPlanPath(workspaceRoot, runId);
   if (!fs.existsSync(planPath)) {
     throw new ArchdiffError(
@@ -65,7 +74,15 @@ export function readRunPlan(workspaceRoot: string, runId: string): RunPlan {
       'Run "c4ad status" or "c4ad sync plan" to see available runs.'
     );
   }
-  return RunPlanSchema.parse(JSON.parse(fs.readFileSync(planPath, 'utf-8')));
+  const rawBuf = fs.readFileSync(planPath);
+  return {
+    plan: RunPlanSchema.parse(JSON.parse(rawBuf.toString('utf-8'))),
+    sha256: sha256String(rawBuf)
+  };
+}
+
+export function readRunPlan(workspaceRoot: string, runId: string): RunPlan {
+  return readRunPlanWithHash(workspaceRoot, runId).plan;
 }
 
 export function readRunState(workspaceRoot: string, runId: string): RunState {
@@ -106,13 +123,26 @@ function allocateNextRunId(workspaceRoot: string, trackingRuns: Array<{ runId: s
   return `R${maxNum + 1}`;
 }
 
+function collectFilesRecursive(dir: string, baseDir: string, acc: string[]): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectFilesRecursive(full, baseDir, acc);
+    } else if (entry.isFile()) {
+      acc.push(path.relative(baseDir, full).split(path.sep).join('/'));
+    }
+  }
+}
+
 function computeModelDirHash(modelDir: string): string {
   if (!fs.existsSync(modelDir)) return '';
-  const files = fs
-    .readdirSync(modelDir)
-    .filter((f) => f.endsWith('.c4'))
-    .sort();
-  const parts = files.map((f) => `${f}:${sha256File(path.join(modelDir, f))}`);
+  const files: string[] = [];
+  collectFilesRecursive(modelDir, modelDir, files);
+  files.sort();
+  const parts = files.map((rel) => {
+    const buf = fs.readFileSync(path.join(modelDir, rel));
+    return `${rel}:${buf.length}:${sha256String(buf)}`;
+  });
   return sha256String(parts.join('\n'));
 }
 
@@ -222,12 +252,19 @@ export function removeRepo(
   return { alias, historyRetained: true };
 }
 
-export function getWorkspaceStatus(workspaceRoot: string): WorkspaceStatus {
+function collectWorkspaceStatus(workspaceRoot: string): {
+  status: WorkspaceStatus;
+  probes: Map<string, RepoProbeResult>;
+  mappedByAlias: Map<string, ReturnType<typeof mapFilesWithRules>>;
+} {
   const config = readConfig(workspaceRoot);
   const localState = readLocalState(workspaceRoot);
   const tracking = readTracking(workspaceRoot);
 
+  const probes = new Map<string, RepoProbeResult>();
+  const mappedByAlias = new Map<string, ReturnType<typeof mapFilesWithRules>>();
   const repos: RepoStatusSummary[] = [];
+
   for (const alias of Object.keys(config.repos).sort()) {
     const repoCfg = config.repos[alias];
     const localLink = localState.repos[alias];
@@ -262,6 +299,8 @@ export function getWorkspaceStatus(workspaceRoot: string): WorkspaceStatus {
 
     const probe = probeRepo(localLink.localPath, repoCfg.ref, lastSyncedSha);
     const mapped = mapFilesWithRules(probe.changedFiles, repoCfg.componentRules);
+    probes.set(alias, probe);
+    mappedByAlias.set(alias, mapped);
 
     repos.push({
       alias,
@@ -288,10 +327,12 @@ export function getWorkspaceStatus(workspaceRoot: string): WorkspaceStatus {
 
   const docs = scanDocs(workspaceRoot, config, tracking);
 
+  const finishedRunIds = new Set(tracking.runs.map((r) => r.runId));
   const runIds = listRunIds(workspaceRoot);
   let activeRun: WorkspaceStatus['activeRun'] = null;
   for (let i = runIds.length - 1; i >= 0; i--) {
     const id = runIds[i];
+    if (finishedRunIds.has(id)) continue;
     const statePath = getRunStatePath(workspaceRoot, id);
     const planPath = getRunPlanPath(workspaceRoot, id);
     if (fs.existsSync(statePath) && fs.existsSync(planPath)) {
@@ -308,14 +349,22 @@ export function getWorkspaceStatus(workspaceRoot: string): WorkspaceStatus {
     docs.some((d) => d.status !== 'unchanged');
 
   return {
-    workspaceRoot,
-    config,
-    tracking,
-    repos,
-    docs,
-    activeRun,
-    hasPendingChanges
+    status: {
+      workspaceRoot,
+      config,
+      tracking,
+      repos,
+      docs,
+      activeRun,
+      hasPendingChanges
+    },
+    probes,
+    mappedByAlias
   };
+}
+
+export function getWorkspaceStatus(workspaceRoot: string): WorkspaceStatus {
+  return collectWorkspaceStatus(workspaceRoot).status;
 }
 
 export interface DoctorCheckItem {
@@ -427,7 +476,7 @@ export function planSync(
   workspaceRoot: string,
   options: { repos?: string[]; docsOnly?: boolean } = {}
 ): PlanSyncResult {
-  const status = getWorkspaceStatus(workspaceRoot);
+  const { status, probes, mappedByAlias } = collectWorkspaceStatus(workspaceRoot);
   const config = status.config;
   const tracking = status.tracking;
   const localState = readLocalState(workspaceRoot);
@@ -520,8 +569,37 @@ export function planSync(
     const localPath = localState.repos[r.alias]!.localPath;
     const repoCfg = config.repos[r.alias]!;
     const lastSyncedSha = tracking.repos[r.alias]?.lastSyncedSha ?? null;
-    const probe = probeRepo(localPath, repoCfg.ref, lastSyncedSha);
-    const mapped = mapFilesWithRules(probe.changedFiles, repoCfg.componentRules);
+    const probe = probes.get(r.alias);
+    const mapped = mappedByAlias.get(r.alias);
+    if (!probe || !mapped || (probe.state !== 'bootstrap' && probe.state !== 'forward-diff')) {
+      fs.rmSync(runDir, { recursive: true, force: true });
+      throw new ArchdiffError(
+        'REPO_BLOCKED',
+        `Repository "${r.alias}" is not in a plannable state (${probe?.state ?? 'unknown'}).`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        probe?.nextAction ?? 'Resolve repository state and re-run "c4ad sync plan".'
+      );
+    }
+    if (!probe.targetSha || !probe.localHeadSha) {
+      fs.rmSync(runDir, { recursive: true, force: true });
+      throw new ArchdiffError(
+        'REPO_BLOCKED',
+        `Repository "${r.alias}" has no pinned target commit.`,
+        EXIT_CODES.BLOCKED_OR_STALE
+      );
+    }
+    if (
+      probe.state === 'forward-diff' &&
+      (!lastSyncedSha || lastSyncedSha === probe.targetSha || !isAncestor(localPath, lastSyncedSha, probe.targetSha))
+    ) {
+      fs.rmSync(runDir, { recursive: true, force: true });
+      throw new ArchdiffError(
+        'NON_FORWARD_RANGE',
+        `Repository "${r.alias}" does not form a valid forward range from ${lastSyncedSha?.slice(0, 9) ?? 'none'} to ${probe.targetSha.slice(0, 9)}.`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Ensure the target ref is a strict descendant of the tracked checkpoint.'
+      );
+    }
 
     return {
       alias: r.alias,
@@ -529,8 +607,8 @@ export function planSync(
       configuredRef: repoCfg.ref,
       branch: probe.branch ?? 'HEAD',
       fromSha: lastSyncedSha,
-      toSha: probe.targetSha!,
-      localHeadSha: probe.localHeadSha!,
+      toSha: probe.targetSha,
+      localHeadSha: probe.localHeadSha,
       upstreamRef: probe.upstreamRef,
       upstreamSha: probe.upstreamSha,
       localHeadBehindUpstream: probe.localHeadBehindUpstream,
@@ -543,6 +621,17 @@ export function planSync(
 
   const plannedDocs: PlannedDocInput[] = selectedDocSummaries.map((d) => {
     const snapshotPath = d.status === 'removed' ? null : snapshotDocToRun(workspaceRoot, config, runId, d.path);
+    if (d.status !== 'removed') {
+      if (!snapshotPath || !fs.existsSync(path.join(workspaceRoot, snapshotPath)) || sha256File(path.join(workspaceRoot, snapshotPath)) !== d.sha256) {
+        fs.rmSync(runDir, { recursive: true, force: true });
+        throw new ArchdiffError(
+          'STALE_DOC',
+          `Document "${d.path}" changed on disk while planning.`,
+          EXIT_CODES.BLOCKED_OR_STALE,
+          'Re-run "c4ad sync plan".'
+        );
+      }
+    }
     return {
       path: d.path,
       status: d.status as 'added' | 'modified' | 'removed',
@@ -619,33 +708,101 @@ export function showSync(
   workspaceRoot: string,
   runId: string
 ): {
-  plan: RunPlan;
+  runId: string;
+  source: 'local' | 'tracking';
+  plan: RunPlan | null;
   state: RunState;
+  trackedRun: RunHistoryEntry | null;
   draftReportExists: boolean;
   publishedReportPath: string | null;
+  brief: ChangeBrief | null;
   nextAction: string;
 } {
-  const plan = readRunPlan(workspaceRoot, runId);
-  const state = readRunState(workspaceRoot, runId);
-  const draftFull = path.join(workspaceRoot, plan.draftReportPath);
-  const publishedRel = `reports/${runId}.json`;
-  const publishedFull = path.join(workspaceRoot, publishedRel);
+  const tracking = readTracking(workspaceRoot);
+  const trackedRun = tracking.runs.find((r) => r.runId === runId) ?? null;
+  const planPath = getRunPlanPath(workspaceRoot, runId);
+  const statePath = getRunStatePath(workspaceRoot, runId);
+  const hasLocalRun = fs.existsSync(planPath) && fs.existsSync(statePath);
 
-  let nextAction = '';
-  if (state.status === 'planned') {
-    nextAction = `Inspect evidence, update model/*.c4, write ${plan.draftReportPath}, then run "c4ad sync check ${runId}".`;
-  } else if (state.status === 'checked') {
-    nextAction = `Run "c4ad sync finish ${runId}" to publish the brief and advance checkpoints.`;
-  } else {
-    nextAction = `Run ${runId} is finished. View ${publishedRel} or open "c4ad ui".`;
+  if (!hasLocalRun && !trackedRun) {
+    throw new ArchdiffError(
+      'RUN_NOT_FOUND',
+      `Run "${runId}" does not exist in this workspace.`,
+      EXIT_CODES.INVALID_INPUT,
+      'Run "c4ad status" or "c4ad sync plan" to see available runs.'
+    );
   }
 
+  let brief: ChangeBrief | null = null;
+  if (trackedRun) {
+    const publishedFull = path.join(workspaceRoot, trackedRun.reportPath);
+    if (!fs.existsSync(publishedFull)) {
+      throw new ArchdiffError(
+        'PUBLISHED_REPORT_MISSING',
+        `Run ${runId} is recorded in tracking.json, but ${trackedRun.reportPath} is missing.`,
+        EXIT_CODES.INTERNAL_ERROR
+      );
+    }
+    brief = ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(publishedFull, 'utf-8')));
+  }
+
+  if (hasLocalRun) {
+    const plan = readRunPlan(workspaceRoot, runId);
+    let state = readRunState(workspaceRoot, runId);
+    if (trackedRun && state.status !== 'finished') {
+      state = {
+        ...state,
+        status: 'finished',
+        updatedAt: trackedRun.finishedAt,
+        finishedAt: trackedRun.finishedAt
+      };
+    }
+
+    const draftFull = path.join(workspaceRoot, plan.draftReportPath);
+    const publishedReportPath = trackedRun ? trackedRun.reportPath : null;
+
+    let nextAction = '';
+    if (state.status === 'planned') {
+      nextAction = `Inspect evidence, update model/*.c4, write ${plan.draftReportPath}, then run "c4ad sync check ${runId}".`;
+    } else if (state.status === 'checked') {
+      nextAction = `Run "c4ad sync finish ${runId}" to publish the brief and advance checkpoints.`;
+    } else {
+      nextAction = `Run ${runId} is finished. View ${publishedReportPath ?? `reports/${runId}.json`} or open "c4ad ui".`;
+    }
+
+    return {
+      runId,
+      source: 'local',
+      plan,
+      state,
+      trackedRun,
+      draftReportExists: fs.existsSync(draftFull),
+      publishedReportPath,
+      brief,
+      nextAction
+    };
+  }
+
+  const tr = trackedRun!;
   return {
-    plan,
-    state,
-    draftReportExists: fs.existsSync(draftFull),
-    publishedReportPath: fs.existsSync(publishedFull) ? publishedRel : null,
-    nextAction
+    runId,
+    source: 'tracking',
+    plan: null,
+    state: {
+      schemaVersion: 1,
+      runId,
+      status: 'finished',
+      updatedAt: tr.finishedAt,
+      checkedAt: null,
+      finishedAt: tr.finishedAt,
+      hashes: null,
+      diagnostics: []
+    },
+    trackedRun: tr,
+    draftReportExists: false,
+    publishedReportPath: tr.reportPath,
+    brief,
+    nextAction: `Run ${runId} is finished. View ${tr.reportPath} or open "c4ad ui".`
   };
 }
 
@@ -768,7 +925,25 @@ export function readSync(
         content: ''
       };
     }
-    const content = fs.readFileSync(path.join(workspaceRoot, docPlan.snapshotPath), 'utf-8');
+    const snapshotFull = path.join(workspaceRoot, docPlan.snapshotPath);
+    if (!fs.existsSync(snapshotFull)) {
+      throw new ArchdiffError(
+        'CORRUPT_DOC_SNAPSHOT',
+        `Saved snapshot for "${docPlan.path}" is missing.`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Re-plan with "c4ad sync plan".'
+      );
+    }
+    const rawBuf = fs.readFileSync(snapshotFull);
+    if (!docPlan.sha256 || sha256String(rawBuf) !== docPlan.sha256) {
+      throw new ArchdiffError(
+        'CORRUPT_DOC_SNAPSHOT',
+        `Saved snapshot for "${docPlan.path}" does not match planned SHA-256.`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Re-plan with "c4ad sync plan".'
+      );
+    }
+    const content = rawBuf.toString('utf-8');
     return {
       runId,
       doc: docPlan.path,
@@ -843,6 +1018,7 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
   const diagnostics: CheckDiagnostic[] = [];
   const paths = workspacePaths(workspaceRoot);
   const localState = readLocalState(workspaceRoot);
+  const tracking = readTracking(workspaceRoot);
 
   const curConfigHash = sha256File(paths.config);
   if (curConfigHash !== plan.hashes.configHash) {
@@ -874,6 +1050,17 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
     });
   }
 
+  const startingModelFull = path.join(workspaceRoot, plan.startingModelPath);
+  if (!fs.existsSync(startingModelFull) || sha256File(startingModelFull) !== plan.hashes.startingModelHash) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'STALE_STARTING_MODEL',
+      target: plan.startingModelPath,
+      message: `Starting model snapshot ${plan.startingModelPath} is missing or modified.`,
+      nextAction: 'Re-plan with "c4ad sync plan".'
+    });
+  }
+
   const config = readConfig(workspaceRoot);
   for (const doc of plan.docs) {
     const diskPath = path.join(workspaceRoot, config.docs.dir, doc.path);
@@ -897,6 +1084,16 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
           nextAction: 'Re-plan with "c4ad sync plan".'
         });
       }
+      const snapshotFull = doc.snapshotPath ? path.join(workspaceRoot, doc.snapshotPath) : null;
+      if (!snapshotFull || !fs.existsSync(snapshotFull) || sha256File(snapshotFull) !== doc.sha256) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'CORRUPT_DOC_SNAPSHOT',
+          target: doc.path,
+          message: `Saved snapshot for document "${doc.path}" is missing or corrupted.`,
+          nextAction: 'Re-plan with "c4ad sync plan".'
+        });
+      }
     }
   }
 
@@ -912,7 +1109,9 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
       });
       continue;
     }
-    if (!gitObjectExists(localPath, `${repo.toSha}^{commit}`)) {
+
+    const toIsFullHex = /^[0-9a-f]{40,64}$/i.test(repo.toSha);
+    if (!toIsFullHex || !gitObjectExists(localPath, `${repo.toSha}^{commit}`)) {
       diagnostics.push({
         severity: 'error',
         code: 'PINNED_COMMIT_MISSING',
@@ -920,7 +1119,9 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
         message: `Pinned commit ${repo.toSha.slice(0, 9)} is no longer available in ${repo.alias}.`,
         nextAction: 'Restore history or re-plan with "c4ad sync plan".'
       });
+      continue;
     }
+
     if (repo.fromSha && !gitObjectExists(localPath, `${repo.fromSha}^{commit}`)) {
       diagnostics.push({
         severity: 'error',
@@ -929,88 +1130,304 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
         message: `Pinned base commit ${repo.fromSha.slice(0, 9)} is no longer available in ${repo.alias}.`,
         nextAction: 'Restore history or re-plan with "c4ad sync plan".'
       });
+      continue;
+    }
+
+    const trackedSha = tracking.repos[repo.alias]?.lastSyncedSha ?? null;
+    if (repo.mode === 'bootstrap') {
+      if (repo.fromSha !== null || trackedSha !== null) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'NON_FORWARD_RANGE',
+          target: repo.alias,
+          message: `Bootstrap plan for "${repo.alias}" conflicts with tracked checkpoint.`,
+          nextAction: 'Re-plan with "c4ad sync plan".'
+        });
+      }
+    } else {
+      if (
+        !repo.fromSha ||
+        repo.fromSha !== trackedSha ||
+        repo.fromSha === repo.toSha ||
+        !isAncestor(localPath, repo.fromSha, repo.toSha)
+      ) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'NON_FORWARD_RANGE',
+          target: repo.alias,
+          message: `Planned range for "${repo.alias}" (${repo.fromSha?.slice(0, 9) ?? 'none'} -> ${repo.toSha.slice(0, 9)}) is not a valid forward range from the tracked checkpoint.`,
+          nextAction: 'Re-plan with "c4ad sync plan".'
+        });
+      }
     }
   }
 
   return diagnostics;
 }
 
-function verifyEvidenceRef(
+function resolveCommitAgainstAllowed(
+  localPath: string,
+  repoAlias: string,
+  rawSha: string,
+  allowedShas: string[]
+): { resolvedSha?: string; diagnostic?: CheckDiagnostic } {
+  if (!/^[0-9a-f]{4,64}$/i.test(rawSha)) {
+    return {
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_INVALID_SHA',
+        target: `${repoAlias}@${rawSha}`,
+        message: `Evidence SHA "${rawSha}" is not a valid hexadecimal commit ID.`,
+        nextAction: 'Use a hexadecimal commit SHA from the planned snapshot or range.'
+      }
+    };
+  }
+
+  const lower = rawSha.toLowerCase();
+  const rangeMatches = Array.from(new Set(allowedShas)).filter((s) => s.toLowerCase().startsWith(lower));
+  if (rangeMatches.length === 0) {
+    return {
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_OUT_OF_RANGE',
+        target: `${repoAlias}@${rawSha}`,
+        message: `Commit "${repoAlias}@${rawSha}" is outside the pinned snapshot or commit range for this run.`,
+        nextAction: 'Cite a commit within the planned run range (or the pinned SHA for bootstrap).'
+      }
+    };
+  }
+  if (rangeMatches.length > 1) {
+    return {
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_SHA_AMBIGUOUS',
+        target: `${repoAlias}@${rawSha}`,
+        message: `Commit prefix "${repoAlias}@${rawSha}" matches multiple commits in the planned range.`,
+        nextAction: 'Use a longer commit SHA prefix.'
+      }
+    };
+  }
+
+  const resolvedSha = rangeMatches[0]!;
+  if (rawSha.length < resolvedSha.length) {
+    const dbMatches = disambiguateCommitPrefix(localPath, rawSha);
+    if (dbMatches.length > 1 || (dbMatches.length === 1 && dbMatches[0]!.toLowerCase() !== resolvedSha.toLowerCase())) {
+      return {
+        diagnostic: {
+          severity: 'error',
+          code: 'EVIDENCE_SHA_AMBIGUOUS',
+          target: `${repoAlias}@${rawSha}`,
+          message: `Commit prefix "${repoAlias}@${rawSha}" is ambiguous in repository "${repoAlias}".`,
+          nextAction: 'Use a longer or full 40-character commit SHA.'
+        }
+      };
+    }
+  }
+
+  if (!gitObjectExists(localPath, `${resolvedSha}^{commit}`)) {
+    return {
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_COMMIT_NOT_FOUND',
+        target: `${repoAlias}@${rawSha}`,
+        message: `Commit evidence "${repoAlias}@${rawSha}" does not exist in local Git history.`,
+        nextAction: 'Use a valid commit SHA from the planned range.'
+      }
+    };
+  }
+
+  return { resolvedSha };
+}
+
+function resolveAndVerifyEvidenceRef(
   workspaceRoot: string,
   plan: RunPlan,
   ref: EvidenceRef
-): CheckDiagnostic | null {
+): { normalized?: EvidenceRef; diagnostic?: CheckDiagnostic } {
   const localState = readLocalState(workspaceRoot);
   if (ref.kind === 'commit') {
     const repo = plan.repos.find((r) => r.alias === ref.repo);
     if (!repo) {
       return {
-        severity: 'error',
-        code: 'EVIDENCE_REPO_NOT_IN_PLAN',
-        target: ref.repo,
-        message: `Commit evidence references repo "${ref.repo}" which was not in plan ${plan.runId}.`,
-        nextAction: 'Only cite repos selected in this run.'
+        diagnostic: {
+          severity: 'error',
+          code: 'EVIDENCE_REPO_NOT_IN_PLAN',
+          target: ref.repo,
+          message: `Commit evidence references repo "${ref.repo}" which was not in plan ${plan.runId}.`,
+          nextAction: 'Only cite repos selected in this run.'
+        }
       };
     }
     const localPath = localState.repos[repo.alias]?.localPath;
-    if (!localPath || !gitObjectExists(localPath, `${ref.sha}^{commit}`)) {
+    if (!localPath || !fs.existsSync(localPath)) {
       return {
-        severity: 'error',
-        code: 'EVIDENCE_COMMIT_NOT_FOUND',
-        target: `${ref.repo}@${ref.sha}`,
-        message: `Commit evidence "${ref.repo}@${ref.sha}" does not exist in local Git history.`,
-        nextAction: 'Use a valid commit SHA from the planned range.'
+        diagnostic: {
+          severity: 'error',
+          code: 'MISSING_REPO_CHECKOUT',
+          target: repo.alias,
+          message: `Local checkout for "${repo.alias}" is missing.`,
+          nextAction: `Relink with "c4ad repo relink ${repo.alias} <path>".`
+        }
       };
     }
-    return null;
+    const allowedShas = repo.mode === 'bootstrap' ? [repo.toSha] : repo.commits.map((c) => c.sha);
+    const res = resolveCommitAgainstAllowed(localPath, repo.alias, ref.sha, allowedShas);
+    if (res.diagnostic || !res.resolvedSha) return { diagnostic: res.diagnostic };
+    return { normalized: { ...ref, sha: res.resolvedSha } };
   }
 
   if (ref.kind === 'file') {
     const repo = plan.repos.find((r) => r.alias === ref.repo);
     if (!repo) {
       return {
-        severity: 'error',
-        code: 'EVIDENCE_REPO_NOT_IN_PLAN',
-        target: ref.repo,
-        message: `File evidence references repo "${ref.repo}" which was not in plan ${plan.runId}.`,
-        nextAction: 'Only cite repos selected in this run.'
+        diagnostic: {
+          severity: 'error',
+          code: 'EVIDENCE_REPO_NOT_IN_PLAN',
+          target: ref.repo,
+          message: `File evidence references repo "${ref.repo}" which was not in plan ${plan.runId}.`,
+          nextAction: 'Only cite repos selected in this run.'
+        }
+      };
+    }
+    if (ref.path.startsWith('/') || ref.path.split('/').includes('..')) {
+      return {
+        diagnostic: {
+          severity: 'error',
+          code: 'EVIDENCE_INVALID_PATH',
+          target: ref.path,
+          message: `File evidence path "${ref.path}" must be a relative path inside the repository.`,
+          nextAction: 'Remove leading slashes or ".." segments.'
+        }
       };
     }
     const localPath = localState.repos[repo.alias]?.localPath;
-    if (!localPath || !gitObjectExists(localPath, `${ref.sha}:${ref.path}`)) {
+    if (!localPath || !fs.existsSync(localPath)) {
       return {
-        severity: 'error',
-        code: 'EVIDENCE_FILE_NOT_FOUND',
-        target: `${ref.repo}@${ref.sha}:${ref.path}`,
-        message: `File evidence "${ref.repo}@${ref.sha}:${ref.path}" does not exist at that commit.`,
-        nextAction: 'Use a valid file path and commit SHA.'
+        diagnostic: {
+          severity: 'error',
+          code: 'MISSING_REPO_CHECKOUT',
+          target: repo.alias,
+          message: `Local checkout for "${repo.alias}" is missing.`,
+          nextAction: `Relink with "c4ad repo relink ${repo.alias} <path>".`
+        }
       };
     }
-    return null;
+    const allowedShas =
+      repo.mode === 'bootstrap'
+        ? [repo.toSha]
+        : [...repo.commits.map((c) => c.sha), ...(repo.fromSha ? [repo.fromSha] : [])];
+    const res = resolveCommitAgainstAllowed(localPath, repo.alias, ref.sha, allowedShas);
+    if (res.diagnostic || !res.resolvedSha) return { diagnostic: res.diagnostic };
+
+    if (!gitObjectExists(localPath, `${res.resolvedSha}:${ref.path}`)) {
+      return {
+        diagnostic: {
+          severity: 'error',
+          code: 'EVIDENCE_FILE_NOT_FOUND',
+          target: `${ref.repo}@${res.resolvedSha}:${ref.path}`,
+          message: `File evidence "${ref.repo}@${ref.sha}:${ref.path}" does not exist at that commit.`,
+          nextAction: 'Use a valid file path and commit SHA.'
+        }
+      };
+    }
+    return { normalized: { ...ref, sha: res.resolvedSha } };
   }
 
   // doc evidence
   const doc = plan.docs.find((d) => d.path === ref.path);
   if (!doc) {
     return {
-      severity: 'error',
-      code: 'EVIDENCE_DOC_NOT_IN_PLAN',
-      target: ref.path,
-      message: `Document evidence "${ref.path}" is not part of plan ${plan.runId}.`,
-      nextAction: 'Only cite documents selected in this run.'
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_DOC_NOT_IN_PLAN',
+        target: ref.path,
+        message: `Document evidence "${ref.path}" is not part of plan ${plan.runId}.`,
+        nextAction: 'Only cite documents selected in this run.'
+      }
+    };
+  }
+  if (!/^[0-9a-f]{8,64}$/i.test(ref.sha256)) {
+    return {
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_DOC_HASH_MISMATCH',
+        target: ref.path,
+        message: `Document evidence hash "${ref.sha256}" is not a valid hexadecimal SHA-256 prefix.`,
+        nextAction: 'Use the hexadecimal SHA-256 from c4ad sync show.'
+      }
     };
   }
   const expected = doc.sha256 ?? doc.previousSha256;
-  if (expected && !expected.startsWith(ref.sha256)) {
+  if (!expected || !expected.toLowerCase().startsWith(ref.sha256.toLowerCase())) {
     return {
-      severity: 'error',
-      code: 'EVIDENCE_DOC_HASH_MISMATCH',
-      target: ref.path,
-      message: `Document evidence hash "${ref.sha256}" does not match planned hash "${expected.slice(0, 12)}".`,
-      nextAction: 'Use the exact SHA-256 from c4ad sync show.'
+      diagnostic: {
+        severity: 'error',
+        code: 'EVIDENCE_DOC_HASH_MISMATCH',
+        target: ref.path,
+        message: `Document evidence hash "${ref.sha256}" does not match planned hash "${expected?.slice(0, 12) ?? 'none'}".`,
+        nextAction: 'Use the exact SHA-256 from c4ad sync show.'
+      }
     };
   }
-  return null;
+  return { normalized: { ...ref, sha256: expected } };
+}
+
+function normalizeBriefEvidence(
+  workspaceRoot: string,
+  plan: RunPlan,
+  brief: ChangeBrief
+): { brief: ChangeBrief; diagnostics: CheckDiagnostic[] } {
+  const diagnostics: CheckDiagnostic[] = [];
+  const inputOutcomes = brief.inputOutcomes.map((outcome) => {
+    const normalizedEvidence: EvidenceRef[] = [];
+    for (const ev of outcome.evidence) {
+      const res = resolveAndVerifyEvidenceRef(workspaceRoot, plan, ev);
+      if (res.diagnostic) diagnostics.push(res.diagnostic);
+      normalizedEvidence.push(res.normalized ?? ev);
+    }
+    return { ...outcome, evidence: normalizedEvidence };
+  });
+
+  const findings = brief.findings.map((finding) => {
+    const normalizedEvidence: EvidenceRef[] = [];
+    for (const ev of finding.evidence) {
+      const res = resolveAndVerifyEvidenceRef(workspaceRoot, plan, ev);
+      if (res.diagnostic) diagnostics.push(res.diagnostic);
+      normalizedEvidence.push(res.normalized ?? ev);
+    }
+    return { ...finding, evidence: normalizedEvidence };
+  });
+
+  return {
+    brief: {
+      ...brief,
+      inputOutcomes,
+      findings
+    },
+    diagnostics
+  };
+}
+
+const STALE_DIAGNOSTIC_CODES = new Set([
+  'STALE_CONFIG',
+  'STALE_TRACKING',
+  'STALE_OVERRIDES',
+  'STALE_DOC',
+  'CORRUPT_DOC_SNAPSHOT',
+  'STALE_STARTING_MODEL',
+  'MISSING_REPO_CHECKOUT',
+  'PINNED_COMMIT_MISSING',
+  'PINNED_BASE_MISSING',
+  'NON_FORWARD_RANGE',
+  'MODEL_CHANGED_DURING_CHECK'
+]);
+
+export function classifyCheckExitCode(ok: boolean, diagnostics: CheckDiagnostic[]): ExitCode {
+  if (ok) return EXIT_CODES.OK;
+  if (diagnostics.some((d) => d.severity === 'error' && STALE_DIAGNOSTIC_CODES.has(d.code))) {
+    return EXIT_CODES.BLOCKED_OR_STALE;
+  }
+  return EXIT_CODES.VALIDATION_FAILED;
 }
 
 export function checkSync(
@@ -1018,13 +1435,15 @@ export function checkSync(
   runId: string
 ): {
   ok: boolean;
+  exitCode: ExitCode;
   state: RunState;
   diagnostics: CheckDiagnostic[];
   brief?: ChangeBrief;
 } {
-  const plan = readRunPlan(workspaceRoot, runId);
+  const tracking = readTracking(workspaceRoot);
+  const { plan, sha256: planHash } = readRunPlanWithHash(workspaceRoot, runId);
   const state = readRunState(workspaceRoot, runId);
-  if (state.status === 'finished') {
+  if (state.status === 'finished' || tracking.runs.some((r) => r.runId === runId)) {
     throw new ArchdiffError(
       'RUN_ALREADY_FINISHED',
       `Run ${runId} is already finished and cannot be re-checked.`,
@@ -1040,8 +1459,11 @@ export function checkSync(
   // 1. Freshness checks
   diagnostics.push(...verifyPlanFreshness(workspaceRoot, plan));
 
-  // 2. Validate & export staged model
+  // 2. Hash model inputs before validation & export, then validate & export staged model
+  const modelHashBefore = computeModelDirHash(paths.modelDir);
   const stagedModelFull = path.join(getRunDir(workspaceRoot, runId), 'staged-model.json');
+  let stagedModelHash = '';
+  let stagedModelRaw: Buffer | null = null;
   const val = validateModel(paths.modelDir);
   if (!val.ok) {
     diagnostics.push({
@@ -1059,12 +1481,23 @@ export function checkSync(
         message: `LikeC4 JSON export failed:\n${exp.error}`,
         nextAction: 'Fix export errors in model/*.c4.'
       });
+    } else if (computeModelDirHash(paths.modelDir) !== modelHashBefore) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'MODEL_CHANGED_DURING_CHECK',
+        message: 'model/*.c4 changed while LikeC4 validation/export was running.',
+        nextAction: 'Re-run "c4ad sync check".'
+      });
+    } else if (fs.existsSync(stagedModelFull)) {
+      stagedModelRaw = fs.readFileSync(stagedModelFull);
+      stagedModelHash = sha256String(stagedModelRaw);
     }
   }
 
   // 3. Validate draft report
   const draftFull = path.join(workspaceRoot, plan.draftReportPath);
   let brief: ChangeBrief | undefined;
+  let draftHash = '';
   if (!fs.existsSync(draftFull)) {
     diagnostics.push({
       severity: 'error',
@@ -1074,7 +1507,9 @@ export function checkSync(
       nextAction: `Write a valid ChangeBrief JSON file to ${plan.draftReportPath}.`
     });
   } else {
-    const rawText = fs.readFileSync(draftFull, 'utf-8');
+    const draftRawBuf = fs.readFileSync(draftFull);
+    draftHash = sha256String(draftRawBuf);
+    const rawText = draftRawBuf.toString('utf-8');
     // Check for leaked local checkout paths
     for (const [alias, link] of Object.entries(localState.repos)) {
       if (rawText.includes(link.localPath)) {
@@ -1090,7 +1525,6 @@ export function checkSync(
 
     try {
       const parsed = ChangeBriefSchema.parse(JSON.parse(rawText));
-      brief = parsed;
 
       if (parsed.runId !== runId) {
         diagnostics.push({
@@ -1098,6 +1532,15 @@ export function checkSync(
           code: 'RUN_ID_MISMATCH',
           message: `Draft report runId "${parsed.runId}" does not match "${runId}".`,
           nextAction: `Set runId to "${runId}".`
+        });
+      }
+
+      if (parsed.kind !== plan.kind) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'RUN_KIND_MISMATCH',
+          message: `Draft report kind "${parsed.kind}" does not match planned kind "${plan.kind}".`,
+          nextAction: `Set kind to "${plan.kind}".`
         });
       }
 
@@ -1110,72 +1553,113 @@ export function checkSync(
         });
       }
 
-      // Coverage for every selected repo and doc
+      // Exact 1-to-1 coverage for every selected repo and doc
+      const expectedInputs = new Map<string, { inputType: 'repo' | 'doc'; id: string }>();
       for (const repo of plan.repos) {
-        const outcome = parsed.inputOutcomes.find(
-          (o) => o.inputType === 'repo' && o.id === repo.alias
-        );
-        if (!outcome) {
-          diagnostics.push({
-            severity: 'error',
-            code: 'MISSING_INPUT_OUTCOME',
-            target: repo.alias,
-            message: `inputOutcomes is missing an entry for repo "${repo.alias}".`,
-            nextAction: `Add an inputOutcomes entry for repo "${repo.alias}".`
-          });
-        } else if (outcome.status === 'blocked') {
-          diagnostics.push({
-            severity: 'error',
-            code: 'INPUT_OUTCOME_BLOCKED',
-            target: repo.alias,
-            message: `Repo "${repo.alias}" outcome is marked blocked: ${outcome.reason}`,
-            nextAction: 'Resolve the blocker before finishing.'
-          });
-        }
+        expectedInputs.set(`repo:${repo.alias}`, { inputType: 'repo', id: repo.alias });
       }
-
       for (const doc of plan.docs) {
-        const outcome = parsed.inputOutcomes.find(
-          (o) => o.inputType === 'doc' && o.id === doc.path
-        );
-        if (!outcome) {
-          diagnostics.push({
-            severity: 'error',
-            code: 'MISSING_INPUT_OUTCOME',
-            target: doc.path,
-            message: `inputOutcomes is missing an entry for doc "${doc.path}".`,
-            nextAction: `Add an inputOutcomes entry for doc "${doc.path}".`
-          });
-        } else if (outcome.status === 'blocked') {
+        expectedInputs.set(`doc:${doc.path}`, { inputType: 'doc', id: doc.path });
+      }
+
+      const seenInputs = new Set<string>();
+      for (const outcome of parsed.inputOutcomes) {
+        const key = `${outcome.inputType}:${outcome.id}`;
+        if (outcome.status === 'blocked') {
           diagnostics.push({
             severity: 'error',
             code: 'INPUT_OUTCOME_BLOCKED',
-            target: doc.path,
-            message: `Doc "${doc.path}" outcome is marked blocked: ${outcome.reason}`,
+            target: outcome.id,
+            message: `${outcome.inputType === 'repo' ? 'Repo' : 'Doc'} "${outcome.id}" outcome is marked blocked: ${outcome.reason}`,
             nextAction: 'Resolve the blocker before finishing.'
+          });
+        }
+
+        if (!expectedInputs.has(key)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'UNEXPECTED_INPUT_OUTCOME',
+            target: outcome.id,
+            message: `inputOutcomes includes unexpected ${outcome.inputType} "${outcome.id}" not in plan ${runId}.`,
+            nextAction: 'Include outcomes only for repos and docs selected in this run.'
+          });
+          continue;
+        }
+
+        if (seenInputs.has(key)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'DUPLICATE_INPUT_OUTCOME',
+            target: outcome.id,
+            message: `inputOutcomes contains duplicate entries for ${outcome.inputType} "${outcome.id}".`,
+            nextAction: `Keep exactly one inputOutcomes entry for "${outcome.id}".`
+          });
+          continue;
+        }
+        seenInputs.add(key);
+
+        if (outcome.status !== 'blocked') {
+          if (outcome.evidence.length === 0) {
+            diagnostics.push({
+              severity: 'error',
+              code: 'MISSING_OUTCOME_EVIDENCE',
+              target: outcome.id,
+              message: `inputOutcomes entry for ${outcome.inputType} "${outcome.id}" (${outcome.status}) requires at least one evidence reference.`,
+              nextAction: `Add relevant evidence for "${outcome.id}".`
+            });
+          } else {
+            const hasRelevant =
+              outcome.inputType === 'repo'
+                ? outcome.evidence.some((ev) => (ev.kind === 'commit' || ev.kind === 'file') && ev.repo === outcome.id)
+                : outcome.evidence.some((ev) => ev.kind === 'doc' && ev.path === outcome.id);
+            if (!hasRelevant) {
+              diagnostics.push({
+                severity: 'error',
+                code: 'IRRELEVANT_OUTCOME_EVIDENCE',
+                target: outcome.id,
+                message: `inputOutcomes entry for ${outcome.inputType} "${outcome.id}" has no evidence referencing "${outcome.id}".`,
+                nextAction: `Add ${outcome.inputType === 'repo' ? 'commit/file' : 'doc'} evidence for "${outcome.id}".`
+              });
+            }
+          }
+        }
+      }
+
+      for (const [key, expected] of expectedInputs.entries()) {
+        if (!seenInputs.has(key)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'MISSING_INPUT_OUTCOME',
+            target: expected.id,
+            message: `inputOutcomes is missing an entry for ${expected.inputType} "${expected.id}".`,
+            nextAction: `Add an inputOutcomes entry for ${expected.inputType} "${expected.id}".`
           });
         }
       }
 
-      // Evidence verification
-      for (const outcome of parsed.inputOutcomes) {
-        for (const ev of outcome.evidence) {
-          const diag = verifyEvidenceRef(workspaceRoot, plan, ev);
-          if (diag) diagnostics.push(diag);
-        }
-      }
-      for (const finding of parsed.findings) {
-        for (const ev of finding.evidence) {
-          const diag = verifyEvidenceRef(workspaceRoot, plan, ev);
-          if (diag) diagnostics.push(diag);
-        }
-      }
+      // Evidence verification & normalization
+      const evidenceRes = normalizeBriefEvidence(workspaceRoot, plan, parsed);
+      diagnostics.push(...evidenceRes.diagnostics);
+      const normalizedBrief = evidenceRes.brief;
+      brief = normalizedBrief;
 
       // Model diff & lint
-      if (fs.existsSync(stagedModelFull)) {
-        const startingModel = loadExportedModel(path.join(workspaceRoot, plan.startingModelPath));
-        const stagedModel = loadExportedModel(stagedModelFull);
-        diagnostics.push(...lintModelAndBrief(plan, parsed, startingModel, stagedModel));
+      const startingModelFull = path.join(workspaceRoot, plan.startingModelPath);
+      if (stagedModelRaw && fs.existsSync(startingModelFull)) {
+        const startingRawBuf = fs.readFileSync(startingModelFull);
+        if (sha256String(startingRawBuf) === plan.hashes.startingModelHash) {
+          const startingModel = JSON.parse(startingRawBuf.toString('utf-8')) as ReturnType<typeof loadExportedModel>;
+          const stagedModel = JSON.parse(stagedModelRaw.toString('utf-8')) as ReturnType<typeof loadExportedModel>;
+          diagnostics.push(
+            ...lintModelAndBrief(
+              plan,
+              normalizedBrief,
+              startingModel,
+              stagedModel,
+              (ref) => resolveAndVerifyEvidenceRef(workspaceRoot, plan, ref).diagnostic ?? null
+            )
+          );
+        }
       }
     } catch (err) {
       diagnostics.push({
@@ -1189,6 +1673,7 @@ export function checkSync(
   }
 
   const hasErrors = diagnostics.some((d) => d.severity === 'error');
+  const exitCode = classifyCheckExitCode(!hasErrors, diagnostics);
   const now = new Date().toISOString();
 
   const nextState: RunState = hasErrors
@@ -1206,9 +1691,11 @@ export function checkSync(
         updatedAt: now,
         checkedAt: now,
         hashes: {
-          modelHash: computeModelDirHash(paths.modelDir),
-          reportHash: sha256File(draftFull),
-          stagedExportHash: sha256File(stagedModelFull)
+          planHash,
+          startingModelHash: plan.hashes.startingModelHash,
+          modelHash: modelHashBefore,
+          reportHash: draftHash,
+          stagedExportHash: stagedModelHash
         },
         diagnostics
       };
@@ -1217,6 +1704,7 @@ export function checkSync(
 
   return {
     ok: !hasErrors,
+    exitCode,
     state: nextState,
     diagnostics,
     brief: hasErrors ? undefined : brief
@@ -1258,41 +1746,81 @@ export function finishSync(
   reportPath: string;
   brief: ChangeBrief;
 } {
-  const plan = readRunPlan(workspaceRoot, runId);
-  const state = readRunState(workspaceRoot, runId);
   const paths = workspacePaths(workspaceRoot);
-  const publishedRel = `reports/${runId}.json`;
-  const publishedFull = path.join(workspaceRoot, publishedRel);
-
-  // Idempotent retry if already finished
-  if (state.status === 'finished') {
-    if (!fs.existsSync(publishedFull)) {
-      throw new ArchdiffError(
-        'PUBLISHED_REPORT_MISSING',
-        `Run ${runId} is marked finished, but ${publishedRel} is missing.`,
-        EXIT_CODES.INTERNAL_ERROR
-      );
-    }
-    const brief = ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(publishedFull, 'utf-8')));
-    return {
-      runId,
-      alreadyFinished: true,
-      reportPath: publishedRel,
-      brief
-    };
-  }
-
-  if (state.status !== 'checked' || !state.hashes) {
-    throw new ArchdiffError(
-      'RUN_NOT_CHECKED',
-      `Run ${runId} has not passed "c4ad sync check ${runId}" yet (status: ${state.status}).`,
-      EXIT_CODES.BLOCKED_OR_STALE,
-      `Run "c4ad sync check ${runId}" first.`
-    );
-  }
-
   acquireFinishLock(paths.finishLock);
   try {
+    const tracking = readTracking(workspaceRoot);
+    const trackedRun = tracking.runs.find((r) => r.runId === runId);
+
+    // 1. Consult tracked history first as the authoritative success marker
+    if (trackedRun) {
+      const publishedFull = path.join(workspaceRoot, trackedRun.reportPath);
+      if (!fs.existsSync(publishedFull)) {
+        throw new ArchdiffError(
+          'PUBLISHED_REPORT_MISSING',
+          `Run ${runId} is marked finished in tracking.json, but ${trackedRun.reportPath} is missing.`,
+          EXIT_CODES.INTERNAL_ERROR
+        );
+      }
+      let brief: ChangeBrief;
+      try {
+        brief = ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(publishedFull, 'utf-8')));
+      } catch (err) {
+        throw new ArchdiffError(
+          'PUBLISHED_REPORT_INVALID',
+          `Published report ${trackedRun.reportPath} is invalid: ${err instanceof Error ? err.message : String(err)}`,
+          EXIT_CODES.INTERNAL_ERROR
+        );
+      }
+      if (brief.runId !== runId) {
+        throw new ArchdiffError(
+          'PUBLISHED_REPORT_INVALID',
+          `Published report ${trackedRun.reportPath} has mismatched runId "${brief.runId}".`,
+          EXIT_CODES.INTERNAL_ERROR
+        );
+      }
+
+      // Repair local state.json and model cache if interrupted after tracking replacement
+      const statePath = getRunStatePath(workspaceRoot, runId);
+      if (fs.existsSync(statePath)) {
+        const localStateObj = readRunState(workspaceRoot, runId);
+        if (localStateObj.status !== 'finished') {
+          atomicWriteJson(statePath, {
+            ...localStateObj,
+            status: 'finished',
+            updatedAt: trackedRun.finishedAt,
+            finishedAt: trackedRun.finishedAt
+          });
+        }
+      }
+      const stagedFull = path.join(getRunDir(workspaceRoot, runId), 'staged-model.json');
+      if (!fs.existsSync(paths.modelCache) && fs.existsSync(stagedFull)) {
+        fs.mkdirSync(paths.localDir, { recursive: true });
+        atomicWriteFile(paths.modelCache, fs.readFileSync(stagedFull, 'utf-8'));
+      }
+
+      return {
+        runId,
+        alreadyFinished: true,
+        reportPath: trackedRun.reportPath,
+        brief
+      };
+    }
+
+    const { plan, sha256: planHash } = readRunPlanWithHash(workspaceRoot, runId);
+    const state = readRunState(workspaceRoot, runId);
+    const publishedRel = `reports/${runId}.json`;
+    const publishedFull = path.join(workspaceRoot, publishedRel);
+
+    if (state.status !== 'checked' || !state.hashes || !state.hashes.planHash || !state.hashes.startingModelHash) {
+      throw new ArchdiffError(
+        'RUN_NOT_CHECKED',
+        `Run ${runId} has not passed "c4ad sync check ${runId}" yet (status: ${state.status}).`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        `Run "c4ad sync check ${runId}" first.`
+      );
+    }
+
     // Re-verify plan freshness & exact checked hashes
     const freshness = verifyPlanFreshness(workspaceRoot, plan);
     if (freshness.length > 0) {
@@ -1306,33 +1834,52 @@ export function finishSync(
 
     const draftFull = path.join(workspaceRoot, plan.draftReportPath);
     const stagedFull = path.join(getRunDir(workspaceRoot, runId), 'staged-model.json');
-    if (!fs.existsSync(draftFull) || !fs.existsSync(stagedFull)) {
+    const startingFull = path.join(workspaceRoot, plan.startingModelPath);
+    if (!fs.existsSync(draftFull) || !fs.existsSync(stagedFull) || !fs.existsSync(startingFull)) {
       throw new ArchdiffError(
         'CHECKED_ARTIFACTS_MISSING',
-        'Checked draft report or staged export is missing.',
+        'Checked draft report, starting model, or staged export is missing.',
         EXIT_CODES.BLOCKED_OR_STALE,
         `Re-run "c4ad sync check ${runId}".`
       );
     }
 
+    const draftRawBuf = fs.readFileSync(draftFull);
+    const stagedRawBuf = fs.readFileSync(stagedFull);
+    const startingRawBuf = fs.readFileSync(startingFull);
+
     const curModelHash = computeModelDirHash(paths.modelDir);
-    const curReportHash = sha256File(draftFull);
-    const curStagedHash = sha256File(stagedFull);
+    const curReportHash = sha256String(draftRawBuf);
+    const curStagedHash = sha256String(stagedRawBuf);
+    const curStartingHash = sha256String(startingRawBuf);
 
     if (
+      planHash !== state.hashes.planHash ||
+      plan.hashes.startingModelHash !== state.hashes.startingModelHash ||
+      curStartingHash !== state.hashes.startingModelHash ||
       curModelHash !== state.hashes.modelHash ||
       curReportHash !== state.hashes.reportHash ||
       curStagedHash !== state.hashes.stagedExportHash
     ) {
       throw new ArchdiffError(
         'EDITED_AFTER_CHECK',
-        `Model or draft report changed after "c4ad sync check ${runId}".`,
+        `Plan, model, or draft report changed after "c4ad sync check ${runId}".`,
         EXIT_CODES.BLOCKED_OR_STALE,
         `Re-run "c4ad sync check ${runId}" before finishing.`
       );
     }
 
-    const brief = ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(draftFull, 'utf-8')));
+    const parsedBrief = ChangeBriefSchema.parse(JSON.parse(draftRawBuf.toString('utf-8')));
+    const evidenceRes = normalizeBriefEvidence(workspaceRoot, plan, parsedBrief);
+    if (evidenceRes.diagnostics.length > 0) {
+      throw new ArchdiffError(
+        'EDITED_AFTER_CHECK',
+        `Brief evidence is no longer valid: ${evidenceRes.diagnostics.map((d) => d.message).join('; ')}`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        `Re-run "c4ad sync check ${runId}" before finishing.`
+      );
+    }
+    const brief = evidenceRes.brief;
     const now = new Date().toISOString();
 
     // 1. Publish brief by runId
@@ -1340,10 +1887,9 @@ export function finishSync(
 
     // 2. Update local model cache
     fs.mkdirSync(paths.localDir, { recursive: true });
-    fs.copyFileSync(stagedFull, paths.modelCache);
+    atomicWriteFile(paths.modelCache, stagedRawBuf.toString('utf-8'));
 
     // 3. Atomically replace tracking.json LAST as the success marker
-    const tracking = readTracking(workspaceRoot);
     const repoRanges: Record<string, { fromSha: string | null; toSha: string }> = {};
     for (const r of plan.repos) {
       tracking.repos[r.alias] = {
@@ -1401,16 +1947,16 @@ export function finishSync(
 }
 
 export function listReports(workspaceRoot: string): ChangeBrief[] {
-  const reportsDir = workspacePaths(workspaceRoot).reportsDir;
-  if (!fs.existsSync(reportsDir)) return [];
-  const files = fs
-    .readdirSync(reportsDir)
-    .filter((f) => /^R\d+\.json$/.test(f))
-    .sort((a, b) => Number.parseInt(b.slice(1), 10) - Number.parseInt(a.slice(1), 10));
+  const tracking = readTracking(workspaceRoot);
   const reports: ChangeBrief[] = [];
-  for (const file of files) {
+  for (const entry of [...tracking.runs].reverse()) {
+    const reportFull = path.join(workspaceRoot, entry.reportPath);
+    if (!fs.existsSync(reportFull)) continue;
     try {
-      reports.push(ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(path.join(reportsDir, file), 'utf-8'))));
+      const brief = ChangeBriefSchema.parse(JSON.parse(fs.readFileSync(reportFull, 'utf-8')));
+      if (brief.runId === entry.runId) {
+        reports.push(brief);
+      }
     } catch {
       // Skip malformed report files
     }

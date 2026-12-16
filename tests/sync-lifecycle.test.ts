@@ -338,9 +338,12 @@ describe('Step 2: full terminal sync lifecycle, validation, and recovery', () =>
     // #needs-intent without PENDING_USER_INPUT fails check
     const systemC4Path = path.join(wsDir, 'model', 'system.c4');
     const prevSystemC4 = fs.readFileSync(systemC4Path, 'utf-8');
+    const r4ValidSystemC4 = prevSystemC4
+      .replace(`commit 'ui@${uiSha2.slice(0, 7)}'`, `commit 'ui@${uiSha3.slice(0, 7)}'`)
+      .replace("changeSummary 'Reuses request ID on retry'", "changeSummary 'Tracks retry attempt count'");
     fs.writeFileSync(
       systemC4Path,
-      prevSystemC4.replace("businessReason 'PENDING_USER_INPUT'", "businessReason 'Already known'"),
+      r4ValidSystemC4.replace("businessReason 'PENDING_USER_INPUT'", "businessReason 'Already known'"),
       'utf-8'
     );
     const draft4Path = path.join(wsDir, plan4.draftReportPath);
@@ -376,7 +379,7 @@ describe('Step 2: full terminal sync lifecycle, validation, and recovery', () =>
     ).toBe(true);
 
     // Restore valid model + test blocker in draft brief
-    fs.writeFileSync(systemC4Path, prevSystemC4, 'utf-8');
+    fs.writeFileSync(systemC4Path, r4ValidSystemC4, 'utf-8');
     fs.writeFileSync(
       draft4Path,
       JSON.stringify({ ...validDraft4, blockers: ['Missing API contract'] }, null, 2),
@@ -441,7 +444,8 @@ describe('Step 2: full terminal sync lifecycle, validation, and recovery', () =>
       'utf-8'
     );
     const staleDocCheck = runCli(['sync', 'check', plan6.runId, '--json'], wsDir);
-    expect(staleDocCheck.exitCode).toBe(4);
+    expect(staleDocCheck.exitCode).toBe(3);
+    expect(parseCliJson(staleDocCheck).ok).toBe(false);
     expect(
       parseCliJson<{ diagnostics: Array<{ code: string }> }>(staleDocCheck).data!.diagnostics.some(
         (d) => d.code === 'STALE_DOC'

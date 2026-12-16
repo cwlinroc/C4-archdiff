@@ -67,6 +67,22 @@ export function gitObjectExists(repoPath: string, spec: string): boolean {
   }
 }
 
+export function disambiguateCommitPrefix(repoPath: string, hexPrefix: string): string[] {
+  if (!/^[0-9a-f]{4,64}$/i.test(hexPrefix)) return [];
+  const raw = tryRunGit(repoPath, ['rev-parse', `--disambiguate=${hexPrefix}`]);
+  if (!raw) return [];
+  const matches: string[] = [];
+  for (const line of raw.split('\n')) {
+    const oid = line.trim();
+    if (!oid) continue;
+    const objType = tryRunGit(repoPath, ['cat-file', '-t', oid])?.trim();
+    if (objType === 'commit') {
+      matches.push(oid);
+    }
+  }
+  return matches;
+}
+
 export interface RepoProbeResult {
   state:
     | 'bootstrap'

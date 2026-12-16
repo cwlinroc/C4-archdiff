@@ -4,14 +4,14 @@ import { AliasSchema } from './config.js';
 export const CommitEvidenceSchema = z.object({
   kind: z.literal('commit'),
   repo: AliasSchema,
-  sha: z.string().min(4),
+  sha: z.string().regex(/^[0-9a-f]{4,64}$/i, 'Expected hexadecimal commit SHA'),
   note: z.string().optional()
 });
 
 export const FileEvidenceSchema = z.object({
   kind: z.literal('file'),
   repo: AliasSchema,
-  sha: z.string().min(4),
+  sha: z.string().regex(/^[0-9a-f]{4,64}$/i, 'Expected hexadecimal commit SHA'),
   path: z.string().min(1),
   lines: z.string().optional(),
   note: z.string().optional()
@@ -20,7 +20,7 @@ export const FileEvidenceSchema = z.object({
 export const DocEvidenceSchema = z.object({
   kind: z.literal('doc'),
   path: z.string().min(1),
-  sha256: z.string().min(8),
+  sha256: z.string().regex(/^[0-9a-f]{8,64}$/i, 'Expected hexadecimal SHA-256'),
   note: z.string().optional()
 });
 

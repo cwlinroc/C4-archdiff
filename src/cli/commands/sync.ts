@@ -1,4 +1,4 @@
-import type { Command } from 'commander';
+import { InvalidArgumentError, type Command } from 'commander';
 import {
   checkSync,
   diffSync,
@@ -9,10 +9,17 @@ import {
 } from '../../core/sync.js';
 import { findWorkspaceRoot } from '../../core/workspace.js';
 import { EXIT_CODES } from '../../schemas/index.js';
-import { handleCliError, printJsonSuccess } from '../output.js';
+import { handleCliError, printJsonResult, printJsonSuccess } from '../output.js';
 
 function collectValues(val: string, prev: string[]): string[] {
   return [...prev, val];
+}
+
+function parseIntOption(val: string): number {
+  if (!/^-?\d+$/.test(val)) {
+    throw new InvalidArgumentError(`Expected an integer, got "${val}".`);
+  }
+  return Number.parseInt(val, 10);
 }
 
 export function registerSyncCommands(program: Command): void {
@@ -23,7 +30,7 @@ export function registerSyncCommands(program: Command): void {
     .description('Pin changed repos and docs into a new immutable sync run')
     .option('--repo <alias>', 'Restrict run to specific repository alias (repeatable)', collectValues, [])
     .option('--docs', 'Include docs only (when no --repo is given) or include docs with selected repos')
-    .action((opts: { repo: string[]; docs?: boolean }) => {
+    .action(async (opts: { repo: string[]; docs?: boolean }) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
@@ -32,7 +39,10 @@ export function registerSyncCommands(program: Command): void {
           repos: opts.repo.length > 0 ? opts.repo : undefined,
           docsOnly: Boolean(opts.docs)
         });
-        if (jsonMode) printJsonSuccess('sync plan', result);
+        if (jsonMode) {
+          await printJsonSuccess('sync plan', result);
+          return;
+        }
 
         if (result.noOp || !result.plan) {
           console.log(result.reason ?? 'No changes to sync.');
@@ -65,27 +75,39 @@ export function registerSyncCommands(program: Command): void {
           }
         }
       } catch (err) {
-        handleCliError('sync plan', err, jsonMode);
+        await handleCliError('sync plan', err, jsonMode);
       }
     });
 
   sync
     .command('show <runId>')
     .description('Show run plan, current state, evidence paths, and next action')
-    .action((runId: string) => {
+    .action(async (runId: string) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = showSync(root, runId);
-        if (jsonMode) printJsonSuccess('sync show', result);
+        if (jsonMode) {
+          await printJsonSuccess('sync show', result);
+          return;
+        }
 
-        console.log(`Run ${result.plan.runId} [${result.state.status}] (${result.plan.kind})`);
-        console.log(`Draft report path: ${result.plan.draftReportPath}`);
-        console.log(`Starting model   : ${result.plan.startingModelPath}`);
+        const kind = result.plan?.kind ?? result.trackedRun?.kind ?? 'unknown';
+        console.log(`Run ${result.runId} [${result.state.status}] (${kind})`);
+        if (result.plan) {
+          console.log(`Draft report path: ${result.plan.draftReportPath}`);
+          console.log(`Starting model   : ${result.plan.startingModelPath}`);
+        }
+        if (result.brief) {
+          console.log(`Headline         : ${result.brief.headline}`);
+        }
+        if (result.publishedReportPath) {
+          console.log(`Published report : ${result.publishedReportPath}`);
+        }
         console.log(`Next             : ${result.nextAction}`);
       } catch (err) {
-        handleCliError('sync show', err, jsonMode);
+        await handleCliError('sync show', err, jsonMode);
       }
     });
 
@@ -96,11 +118,11 @@ export function registerSyncCommands(program: Command): void {
     .option('--patch', 'Return unified diff patch instead of file summary')
     .option('--path <file>', 'Filter diff to specific path(s)', collectValues, [])
     .option('--component <id>', 'Filter diff to files mapped to a C4 component ID')
-    .option('--offset <n>', 'Line offset for patch pagination', (v) => Number.parseInt(v, 10))
-    .option('--max-lines <n>', 'Max lines to return', (v) => Number.parseInt(v, 10))
-    .option('--max-bytes <n>', 'Max bytes to return', (v) => Number.parseInt(v, 10))
+    .option('--offset <n>', 'Line offset for patch pagination', parseIntOption)
+    .option('--max-lines <n>', 'Max lines to return', parseIntOption)
+    .option('--max-bytes <n>', 'Max bytes to return', parseIntOption)
     .action(
-      (
+      async (
         runId: string,
         opts: {
           repo: string;
@@ -125,7 +147,10 @@ export function registerSyncCommands(program: Command): void {
             maxLines: opts.maxLines,
             maxBytes: opts.maxBytes
           });
-          if (jsonMode) printJsonSuccess('sync diff', result);
+          if (jsonMode) {
+            await printJsonSuccess('sync diff', result);
+            return;
+          }
 
           if ('patch' in result) {
             console.log(result.patch);
@@ -139,7 +164,7 @@ export function registerSyncCommands(program: Command): void {
             console.log(result.diffStat || '(no diff stat)');
           }
         } catch (err) {
-          handleCliError('sync diff', err, jsonMode);
+          await handleCliError('sync diff', err, jsonMode);
         }
       }
     );
@@ -151,11 +176,11 @@ export function registerSyncCommands(program: Command): void {
     .option('--path <file>', 'File or directory path inside the repository')
     .option('--tree', 'List repository file tree at pinned SHA')
     .option('--doc <relPath>', 'Read snapshotted document from docs/context/')
-    .option('--start-line <n>', '1-based starting line', (v) => Number.parseInt(v, 10))
-    .option('--max-lines <n>', 'Max lines to read', (v) => Number.parseInt(v, 10))
-    .option('--max-bytes <n>', 'Max bytes to read', (v) => Number.parseInt(v, 10))
+    .option('--start-line <n>', '1-based starting line', parseIntOption)
+    .option('--max-lines <n>', 'Max lines to read', parseIntOption)
+    .option('--max-bytes <n>', 'Max bytes to read', parseIntOption)
     .action(
-      (
+      async (
         runId: string,
         opts: {
           repo?: string;
@@ -172,7 +197,10 @@ export function registerSyncCommands(program: Command): void {
         try {
           const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
           const result = readSync(root, runId, opts);
-          if (jsonMode) printJsonSuccess('sync read', result);
+          if (jsonMode) {
+            await printJsonSuccess('sync read', result);
+            return;
+          }
 
           if ('entries' in result && result.entries) {
             for (const entry of result.entries) {
@@ -185,7 +213,7 @@ export function registerSyncCommands(program: Command): void {
             console.log(result.content);
           }
         } catch (err) {
-          handleCliError('sync read', err, jsonMode);
+          await handleCliError('sync read', err, jsonMode);
         }
       }
     );
@@ -193,14 +221,28 @@ export function registerSyncCommands(program: Command): void {
   sync
     .command('check <runId>')
     .description('Validate LikeC4 model, staged export, draft brief, and traceability rules')
-    .action((runId: string) => {
+    .action(async (runId: string) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = checkSync(root, runId);
-        const exitCode = result.ok ? EXIT_CODES.OK : EXIT_CODES.VALIDATION_FAILED;
-        if (jsonMode) printJsonSuccess('sync check', result, exitCode);
+        const exitCode = result.exitCode;
+        if (jsonMode) {
+          await printJsonResult(
+            'sync check',
+            result,
+            exitCode,
+            result.ok
+              ? undefined
+              : {
+                  code: exitCode === EXIT_CODES.BLOCKED_OR_STALE ? 'RUN_STALE' : 'VALIDATION_FAILED',
+                  message: `Check failed for run ${runId} with ${result.diagnostics.length} diagnostic(s).`,
+                  nextAction: result.diagnostics.find((d) => d.nextAction)?.nextAction
+                }
+          );
+          return;
+        }
 
         if (result.ok) {
           console.log(`Check passed for run ${runId}.`);
@@ -212,22 +254,25 @@ export function registerSyncCommands(program: Command): void {
             if (d.nextAction) console.error(`    Next: ${d.nextAction}`);
           }
         }
-        process.exit(exitCode);
+        process.exitCode = exitCode;
       } catch (err) {
-        handleCliError('sync check', err, jsonMode);
+        await handleCliError('sync check', err, jsonMode);
       }
     });
 
   sync
     .command('finish <runId>')
     .description('Publish the checked brief and atomically advance tracking checkpoints')
-    .action((runId: string) => {
+    .action(async (runId: string) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = finishSync(root, runId);
-        if (jsonMode) printJsonSuccess('sync finish', result);
+        if (jsonMode) {
+          await printJsonSuccess('sync finish', result);
+          return;
+        }
 
         console.log(
           result.alreadyFinished
@@ -235,7 +280,7 @@ export function registerSyncCommands(program: Command): void {
             : `Finished run ${result.runId}. Published ${result.reportPath} and updated tracking.json.`
         );
       } catch (err) {
-        handleCliError('sync finish', err, jsonMode);
+        await handleCliError('sync finish', err, jsonMode);
       }
     });
 }

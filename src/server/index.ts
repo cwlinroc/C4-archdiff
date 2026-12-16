@@ -12,11 +12,11 @@ import {
   listAllRuns,
   listReports,
   planSync,
-  readRunPlan,
-  readRunState
+  showSync
 } from '../core/sync.js';
 import {
   DeleteIntentRequestSchema,
+  EXIT_CODES,
   PlanRunRequestSchema,
   SaveIntentRequestSchema,
   type CheckDiagnostic,
@@ -188,15 +188,13 @@ export async function startExplorerServer(
           const runId = runActionMatch[1]!;
           const action = runActionMatch[2];
           if (!action && method === 'GET') {
-            sendJson(res, 200, {
-              plan: readRunPlan(workspaceRoot, runId),
-              state: readRunState(workspaceRoot, runId)
-            });
+            sendJson(res, 200, showSync(workspaceRoot, runId));
             return;
           }
           if (action === 'check' && method === 'POST') {
             const result = checkSync(workspaceRoot, runId);
-            sendJson(res, result.ok ? 200 : 422, result);
+            const status = result.ok ? 200 : result.exitCode === EXIT_CODES.BLOCKED_OR_STALE ? 409 : 422;
+            sendJson(res, status, result);
             return;
           }
           if (action === 'finish' && method === 'POST') {

@@ -2,19 +2,22 @@ import type { Command } from 'commander';
 import { getWorkspaceStatus, runDoctor } from '../../core/sync.js';
 import { findWorkspaceRoot } from '../../core/workspace.js';
 import { EXIT_CODES } from '../../schemas/index.js';
-import { handleCliError, printJsonSuccess } from '../output.js';
+import { handleCliError, printJsonResult, printJsonSuccess } from '../output.js';
 
 export function registerStatusAndDoctorCommands(program: Command): void {
   program
     .command('status')
     .description('Show repository drift, document changes, and active sync run state')
-    .action(() => {
+    .action(async () => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const status = getWorkspaceStatus(root);
-        if (jsonMode) printJsonSuccess('status', status);
+        if (jsonMode) {
+          await printJsonSuccess('status', status);
+          return;
+        }
 
         console.log(`Workspace: ${status.config.projectName} (${status.workspaceRoot})`);
         console.log('\nRepositories:');
@@ -51,21 +54,34 @@ export function registerStatusAndDoctorCommands(program: Command): void {
           );
         }
       } catch (err) {
-        handleCliError('status', err, jsonMode);
+        await handleCliError('status', err, jsonMode);
       }
     });
 
   program
     .command('doctor')
     .description('Diagnose Node runtime, LikeC4 binary, model validity, and repository links')
-    .action(() => {
+    .action(async () => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = runDoctor(root);
         const exitCode = result.ok ? EXIT_CODES.OK : EXIT_CODES.VALIDATION_FAILED;
-        if (jsonMode) printJsonSuccess('doctor', result, exitCode);
+        if (jsonMode) {
+          await printJsonResult(
+            'doctor',
+            result,
+            exitCode,
+            result.ok
+              ? undefined
+              : {
+                  code: 'DOCTOR_FAILED',
+                  message: 'One or more workspace doctor checks failed.'
+                }
+          );
+          return;
+        }
 
         for (const c of result.checks) {
           const mark = c.ok ? 'PASS' : 'FAIL';
@@ -74,9 +90,9 @@ export function registerStatusAndDoctorCommands(program: Command): void {
             console.log(`       Next: ${c.nextAction}`);
           }
         }
-        process.exit(exitCode);
+        process.exitCode = exitCode;
       } catch (err) {
-        handleCliError('doctor', err, jsonMode);
+        await handleCliError('doctor', err, jsonMode);
       }
     });
 }

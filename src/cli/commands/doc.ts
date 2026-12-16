@@ -15,7 +15,7 @@ export function registerDocCommands(program: Command): void {
     .option('--model-id <ids...>', 'Associate with C4 model ID(s)')
     .option('--force', 'Overwrite existing file in docs/context/')
     .action(
-      (
+      async (
         srcPath: string,
         opts: { name?: string; repo?: string[]; modelId?: string[]; force?: boolean }
       ) => {
@@ -29,10 +29,13 @@ export function registerDocCommands(program: Command): void {
             modelIds: opts.modelId,
             force: opts.force
           });
-          if (jsonMode) printJsonSuccess('doc add', result);
+          if (jsonMode) {
+            await printJsonSuccess('doc add', result);
+            return;
+          }
           console.log(`Added doc: docs/context/${result.destRelativePath} (${result.sha256.slice(0, 12)})`);
         } catch (err) {
-          handleCliError('doc add', err, jsonMode);
+          await handleCliError('doc add', err, jsonMode);
         }
       }
     );
@@ -40,13 +43,16 @@ export function registerDocCommands(program: Command): void {
   doc
     .command('list')
     .description('List tracked and pending documents in docs/context/')
-    .action(() => {
+    .action(async () => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const status = getWorkspaceStatus(root);
-        if (jsonMode) printJsonSuccess('doc list', { docs: status.docs });
+        if (jsonMode) {
+          await printJsonSuccess('doc list', { docs: status.docs });
+          return;
+        }
         if (status.docs.length === 0) {
           console.log('No documents in docs/context/. Run "c4ad doc add <path>".');
           return;
@@ -55,7 +61,7 @@ export function registerDocCommands(program: Command): void {
           console.log(`- ${d.path} [${d.status}] ${d.sha256 ? d.sha256.slice(0, 12) : '(removed)'}`);
         }
       } catch (err) {
-        handleCliError('doc list', err, jsonMode);
+        await handleCliError('doc list', err, jsonMode);
       }
     });
 }

@@ -26,7 +26,8 @@ export function registerInitCommand(program: Command): void {
             placeholder: defaultName
           });
           if (clack.isCancel(answer)) {
-            process.exit(EXIT_CODES.INVALID_INPUT);
+            process.exitCode = EXIT_CODES.INVALID_INPUT;
+            return;
           }
           projectName = String(answer);
         }
@@ -37,7 +38,8 @@ export function registerInitCommand(program: Command): void {
         });
 
         if (jsonMode) {
-          printJsonSuccess('init', result);
+          await printJsonSuccess('init', result);
+          return;
         }
 
         if (result.dryRun) {
@@ -54,7 +56,7 @@ export function registerInitCommand(program: Command): void {
         console.log('  c4ad doctor');
         console.log('  c4ad sync plan');
       } catch (err) {
-        handleCliError('init', err, jsonMode);
+        await handleCliError('init', err, jsonMode);
       }
     });
 }

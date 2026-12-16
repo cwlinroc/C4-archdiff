@@ -10,17 +10,20 @@ export function registerRepoCommands(program: Command): void {
     .command('add <alias> <path>')
     .description('Link a local Git repository under a stable alias')
     .option('--ref <ref>', 'Git ref to track (default: HEAD)', 'HEAD')
-    .action((alias: string, repoPath: string, opts: { ref?: string }) => {
+    .action(async (alias: string, repoPath: string, opts: { ref?: string }) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = addRepo(root, alias, repoPath, { ref: opts.ref });
-        if (jsonMode) printJsonSuccess('repo add', result);
+        if (jsonMode) {
+          await printJsonSuccess('repo add', result);
+          return;
+        }
         console.log(`Linked "${result.alias}" -> ${result.localPath} (ref: ${result.ref})`);
         console.log('Next: run "c4ad sync plan" when ready to bootstrap.');
       } catch (err) {
-        handleCliError('repo add', err, jsonMode);
+        await handleCliError('repo add', err, jsonMode);
       }
     });
 
@@ -28,16 +31,19 @@ export function registerRepoCommands(program: Command): void {
     .command('relink <alias> <path>')
     .description('Update the local checkout path for an existing repository alias')
     .option('--ref <ref>', 'Optionally update the tracked Git ref')
-    .action((alias: string, repoPath: string, opts: { ref?: string }) => {
+    .action(async (alias: string, repoPath: string, opts: { ref?: string }) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = relinkRepo(root, alias, repoPath, { ref: opts.ref });
-        if (jsonMode) printJsonSuccess('repo relink', result);
+        if (jsonMode) {
+          await printJsonSuccess('repo relink', result);
+          return;
+        }
         console.log(`Relinked "${result.alias}" -> ${result.localPath} (ref: ${result.ref})`);
       } catch (err) {
-        handleCliError('repo relink', err, jsonMode);
+        await handleCliError('repo relink', err, jsonMode);
       }
     });
 
@@ -45,29 +51,35 @@ export function registerRepoCommands(program: Command): void {
     .command('remove <alias>')
     .description('Unlink a local checkout (retains tracking history by default)')
     .option('--purge-config', 'Also remove the alias from archdiff.config.json')
-    .action((alias: string, opts: { purgeConfig?: boolean }) => {
+    .action(async (alias: string, opts: { purgeConfig?: boolean }) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const result = removeRepo(root, alias, { purgeConfig: opts.purgeConfig });
-        if (jsonMode) printJsonSuccess('repo remove', result);
+        if (jsonMode) {
+          await printJsonSuccess('repo remove', result);
+          return;
+        }
         console.log(`Unlinked "${result.alias}". Tracking history retained in tracking.json.`);
       } catch (err) {
-        handleCliError('repo remove', err, jsonMode);
+        await handleCliError('repo remove', err, jsonMode);
       }
     });
 
   repo
     .command('list')
     .description('List configured repositories and their local link/sync state')
-    .action(() => {
+    .action(async () => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
       const jsonMode = Boolean(globalOpts.json);
       try {
         const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
         const status = getWorkspaceStatus(root);
-        if (jsonMode) printJsonSuccess('repo list', { repos: status.repos });
+        if (jsonMode) {
+          await printJsonSuccess('repo list', { repos: status.repos });
+          return;
+        }
         if (status.repos.length === 0) {
           console.log('No repositories linked yet. Run "c4ad repo add <alias> <path>".');
           return;
@@ -79,7 +91,7 @@ export function registerRepoCommands(program: Command): void {
           );
         }
       } catch (err) {
-        handleCliError('repo list', err, jsonMode);
+        await handleCliError('repo list', err, jsonMode);
       }
     });
 }
