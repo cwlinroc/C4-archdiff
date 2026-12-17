@@ -1,6 +1,6 @@
 # C4-archdiff initial review
 
-**Reviewed:** `f11b28e` against [the migration plan](../plan-migrate-to-cli.md), 2026-12-16.
+**Reviewed:** `f11b28e` against [the migration plan](./plan-migrate-to-cli.md), 2026-12-16.
 
 **Recommendation:** Fix findings 1–5 before allowing an agent to advance checkpoints unattended or migrating a shared workspace. In temporary workspaces, I could move a checkpoint backwards, publish evidence from a future commit, and leave a successfully published run unable to finish on retry.
 

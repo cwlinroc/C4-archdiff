@@ -27,3 +27,33 @@ c4ad ui
 - `c4ad sync check <runId>`, `sync finish <runId>`
 - `c4ad migrate legacy <sourceDir> [--dest <dir>]`
 - `c4ad ui [--port <port>]`
+
+## Development
+
+Use Node.js 22.23.3 or newer and pnpm. From the repository root, install dependencies and run the CLI from source against a scratch workspace:
+
+```sh
+pnpm install
+pnpm dev:cli init ../c4ad-sandbox --json
+pnpm dev:cli --workspace ../c4ad-sandbox status
+```
+
+For live Explorer updates, run these commands in separate terminals and open the URL Vite prints. Vite forwards `/api` requests to the CLI server on port 4173.
+
+```sh
+# Terminal 1
+pnpm dev:cli --workspace ../c4ad-sandbox ui
+
+# Terminal 2
+pnpm exec vite --config web/vite.config.ts
+```
+
+After making changes, rebuild before testing. The tests use the compiled CLI and Explorer in `dist/`.
+
+```sh
+pnpm typecheck
+pnpm build
+pnpm test
+```
+
+To run one test file after building, use `pnpm test tests/sync-lifecycle.test.ts`.
