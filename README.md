@@ -38,6 +38,8 @@ pnpm dev:cli init ../c4ad-sandbox --json
 pnpm dev:cli --workspace ../c4ad-sandbox status
 ```
 
+For manual testing from any directory, run `./install-global.sh` from the repository root after `pnpm install`. It builds and packs the CLI and Explorer, then installs `c4ad` into npm's global prefix. Rerun it after making changes.
+
 For live Explorer updates, run these commands in separate terminals and open the URL Vite prints. Vite forwards `/api` requests to the CLI server on port 4173.
 
 ```sh
