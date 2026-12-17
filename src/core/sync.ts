@@ -29,14 +29,14 @@ import {
   probeRepo,
   readDiffPatch,
   readFileAtSha,
+  readFilteredSummary,
   verifyGitRoot,
   type RepoProbeResult
 } from './git.js';
-import { exportModelJson, resolveLikec4Bin, validateModel, writePublishedModelCache } from './likec4.js';
+import { exportModelJson, publishedModelMeta, resolveLikec4Bin, validateModel, writePublishedModelCache } from './likec4.js';
 import { mapFilesWithRules } from './mapping.js';
 import { lintModelAndBrief, loadExportedModel } from './model-diff.js';
 import {
-  atomicWriteFile,
   atomicWriteJson,
   computeModelDirHash,
   readConfig,
@@ -468,6 +468,9 @@ export function planSync(
   const paths = workspacePaths(workspaceRoot);
 
   const explicitRepos = options.repos?.map((r) => AliasSchema.parse(r.trim())) ?? [];
+  if (options.repos && explicitRepos.length === 0) {
+    throw new ArchdiffError('EMPTY_REPO_SELECTION', 'Select at least one repository or omit repos.', EXIT_CODES.INVALID_INPUT);
+  }
   for (const alias of explicitRepos) {
     if (!config.repos[alias]) {
       throw new ArchdiffError(
@@ -504,7 +507,9 @@ export function planSync(
         r.state === 'unlinked' ||
         r.state.startsWith('blocked-')
     );
-    selectedDocSummaries = status.docs.filter((d) => d.status !== 'unchanged');
+    if (options.includeDocs !== false) {
+      selectedDocSummaries = status.docs.filter((d) => d.status !== 'unchanged');
+    }
   }
 
   // Check if any selected repo is blocked or unlinked
@@ -793,8 +798,8 @@ export function showSync(
 
 function matchesPathFilter(filePath: string, filter: string): boolean {
   const normFile = filePath.replace(/^\/+/, '').replace(/\/+$/, '');
-  const normFilter = filter.replace(/^\/+/, '').replace(/\/+$/, '');
-  if (!normFilter) return true;
+  const normFilter = filter.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
+  if (!normFilter || normFilter === '.') return true;
   return normFile === normFilter || normFile.startsWith(`${normFilter}/`);
 }
 
@@ -834,8 +839,11 @@ export function diffSync(
     );
   }
 
-  const hasPathFilter = Boolean(options.paths && options.paths.length > 0);
-  const hasComponentFilter = Boolean(options.component);
+  if (options.component === '' || options.paths?.includes('')) {
+    throw new ArchdiffError('EMPTY_DIFF_FILTER', 'Diff filters cannot be empty strings.', EXIT_CODES.INVALID_INPUT);
+  }
+  const hasPathFilter = options.paths !== undefined;
+  const hasComponentFilter = options.component !== undefined;
   const hasFilter = hasPathFilter || hasComponentFilter;
 
   let matchedChangedFiles = repoPlan.changedFiles;
@@ -850,17 +858,23 @@ export function diffSync(
     );
   }
 
+  const selectedPaths = hasFilter
+    ? [...new Set(matchedChangedFiles.flatMap((f) => f.previousPath ? [f.previousPath, f.path] : [f.path]))]
+    : undefined;
+
   if (!options.patch || repoPlan.mode === 'bootstrap') {
+    const summary = selectedPaths && repoPlan.fromSha
+      ? readFilteredSummary(repoPath, `${repoPlan.fromSha}..${repoPlan.toSha}`, selectedPaths, repoPlan.commits)
+      : { commits: repoPlan.commits, diffStat: repoPlan.diffStat };
     return {
       runId,
       alias: repoPlan.alias,
       mode: repoPlan.mode,
       fromSha: repoPlan.fromSha,
       toSha: repoPlan.toSha,
-      commits: repoPlan.commits,
-      changedFiles: hasFilter ? matchedChangedFiles : repoPlan.changedFiles,
-      unmappedFiles: repoPlan.unmappedFiles,
-      diffStat: hasFilter && matchedChangedFiles.length === 0 ? '' : repoPlan.diffStat
+      ...summary,
+      changedFiles: matchedChangedFiles,
+      unmappedFiles: matchedChangedFiles.filter((f) => f.components.length === 0).map((f) => f.path)
     };
   }
 
@@ -873,37 +887,8 @@ export function diffSync(
     );
   }
 
-  let patchPaths: string[] | undefined;
-  if (hasComponentFilter) {
-    const uniquePaths = new Set<string>();
-    for (const f of matchedChangedFiles) {
-      uniquePaths.add(f.path);
-      if (f.previousPath) uniquePaths.add(f.previousPath);
-    }
-    patchPaths = Array.from(uniquePaths);
-    if (patchPaths.length === 0) {
-      return {
-        runId,
-        alias: repoPlan.alias,
-        mode: repoPlan.mode,
-        fromSha: repoPlan.fromSha,
-        toSha: repoPlan.toSha,
-        totalLines: 0,
-        offset: Math.max(0, options.offset ?? 0),
-        returnedLines: 0,
-        returnedBytes: 0,
-        truncated: false,
-        nextOffset: null,
-        nextCursor: null,
-        patch: ''
-      };
-    }
-  } else if (hasPathFilter) {
-    patchPaths = options.paths;
-  }
-
   const patchResult = readDiffPatch(repoPath, repoPlan.fromSha, repoPlan.toSha, {
-    paths: patchPaths,
+    paths: selectedPaths,
     offset: options.offset,
     maxLines: options.maxLines,
     maxBytes: options.maxBytes,
@@ -1021,14 +1006,20 @@ export function readSync(
 
   if (options.tree || !options.path) {
     const entries = listTreeAtSha(repoPath, repoPlan.toSha, options.path);
+    const start = options.cursor === undefined ? 0 : Number(/^(\d+):0$/.exec(options.cursor)?.[1]);
+    if (options.cursor !== undefined && (!Number.isSafeInteger(start) || start >= entries.length)) {
+      throw new ArchdiffError('INVALID_CURSOR', 'Invalid tree pagination cursor.', EXIT_CODES.INVALID_INPUT);
+    }
+    const end = start + Math.min(500, Math.max(1, options.maxLines ?? 500));
     return {
       runId,
       alias: repoPlan.alias,
       sha: repoPlan.toSha,
       subPath: options.path ?? '',
       totalEntries: entries.length,
-      entries: entries.slice(0, 500),
-      truncated: entries.length > 500
+      entries: entries.slice(start, end),
+      truncated: entries.length > end,
+      nextCursor: entries.length > end ? `${end}:0` : null
     };
   }
 
@@ -1767,6 +1758,28 @@ function releaseFinishLock(lockPath: string): void {
   }
 }
 
+// A clean clone can rebuild the checked export. Never race a concurrent finish
+// or let an export for an older tracking snapshot replace a newer cache.
+export function restorePublishedModelCache(workspaceRoot: string, runId: string, rawJson: string): void {
+  const paths = workspacePaths(workspaceRoot);
+  try {
+    acquireFinishLock(paths.finishLock);
+  } catch (err) {
+    if (err instanceof ArchdiffError && err.code === 'FINISH_LOCKED') return;
+    throw err;
+  }
+  try {
+    const latest = readTracking(workspaceRoot).runs.at(-1);
+    if (latest?.runId !== runId) return;
+    const meta = publishedModelMeta(workspaceRoot, latest);
+    if (meta && meta.exportSha256 === sha256String(rawJson)) {
+      writePublishedModelCache(workspaceRoot, rawJson, meta);
+    }
+  } finally {
+    releaseFinishLock(paths.finishLock);
+  }
+}
+
 export function finishSync(
   workspaceRoot: string,
   runId: string
@@ -1812,9 +1825,8 @@ export function finishSync(
 
       // Repair local state.json and model cache if interrupted after tracking replacement
       const statePath = getRunStatePath(workspaceRoot, runId);
-      let localStateObj: RunState | null = null;
       if (fs.existsSync(statePath)) {
-        localStateObj = readRunState(workspaceRoot, runId);
+        const localStateObj = readRunState(workspaceRoot, runId);
         if (localStateObj.status !== 'finished') {
           atomicWriteJson(statePath, {
             ...localStateObj,
@@ -1825,16 +1837,12 @@ export function finishSync(
         }
       }
       const stagedFull = path.join(getRunDir(workspaceRoot, runId), 'staged-model.json');
-      if (!fs.existsSync(paths.modelCache) && fs.existsSync(stagedFull)) {
+      if (tracking.runs.at(-1) === trackedRun && !fs.existsSync(paths.modelCache) && fs.existsSync(stagedFull)) {
+        const meta = publishedModelMeta(workspaceRoot, trackedRun);
         const stagedText = fs.readFileSync(stagedFull, 'utf-8');
-        const repairedModelHash =
-          localStateObj?.hashes?.modelHash ?? computeModelDirHash(paths.modelDir);
-        const repairedExportHash = localStateObj?.hashes?.stagedExportHash ?? sha256String(stagedText);
-        writePublishedModelCache(workspaceRoot, stagedText, {
-          runId,
-          modelDirHash: repairedModelHash,
-          exportSha256: repairedExportHash
-        });
+        if (meta && sha256String(stagedText) === meta.exportSha256) {
+          writePublishedModelCache(workspaceRoot, stagedText, meta);
+        }
       }
 
       return {
@@ -1923,7 +1931,14 @@ export function finishSync(
     // 1. Publish brief by runId
     atomicWriteJson(publishedFull, brief);
 
-    // 2. Update local model cache
+    // 2. A fresh clone may have only the rebuilt cache and no staged export.
+    // Keep one verified fallback until tracking advances, including on retries.
+    const previous = tracking.runs.at(-1);
+    const previousMeta = previous && publishedModelMeta(workspaceRoot, previous);
+    if (previousMeta && previousMeta.exportSha256 !== curStagedHash && fs.existsSync(paths.modelCache)
+        && sha256File(paths.modelCache) === previousMeta.exportSha256) {
+      fs.copyFileSync(paths.modelCache, paths.previousModelCache);
+    }
     writePublishedModelCache(workspaceRoot, stagedRawBuf.toString('utf-8'), {
       runId,
       modelDirHash: curModelHash,
@@ -1960,6 +1975,8 @@ export function finishSync(
       kind: plan.kind,
       headline: brief.headline,
       reportPath: publishedRel,
+      modelDirHash: curModelHash,
+      exportSha256: curStagedHash,
       repoRanges,
       docPaths: plan.docs.map((d) => d.path)
     });
@@ -1987,8 +2004,7 @@ export function finishSync(
   }
 }
 
-export function listReports(workspaceRoot: string): ChangeBrief[] {
-  const tracking = readTracking(workspaceRoot);
+export function listReports(workspaceRoot: string, tracking = readTracking(workspaceRoot)): ChangeBrief[] {
   const reports: ChangeBrief[] = [];
   for (const entry of [...tracking.runs].reverse()) {
     const reportFull = path.join(workspaceRoot, entry.reportPath);

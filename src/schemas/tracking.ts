@@ -25,6 +25,9 @@ export const RunHistoryEntrySchema = z.object({
   kind: z.enum(['bootstrap', 'diff', 'docs-only']),
   headline: z.string().min(1),
   reportPath: z.string().min(1),
+  // Older workspaces only recorded these in ignored local state.
+  modelDirHash: z.string().length(64).optional(),
+  exportSha256: z.string().length(64).optional(),
   repoRanges: z.record(
     AliasSchema,
     z.object({

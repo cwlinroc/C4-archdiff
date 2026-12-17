@@ -14,8 +14,9 @@ export async function fetchWorkspace(): Promise<ExplorerWorkspaceResponse> {
   return (await res.json()) as ExplorerWorkspaceResponse;
 }
 
-export async function fetchModel(): Promise<RawLikeC4Model> {
-  const res = await fetch('/api/model', { cache: 'no-store' });
+export async function fetchModel(revision?: string): Promise<RawLikeC4Model> {
+  const query = revision ? `?revision=${encodeURIComponent(revision)}` : '';
+  const res = await fetch(`/api/model${query}`, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`Failed to load model (${res.status})`);
   }

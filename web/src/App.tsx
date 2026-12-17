@@ -28,16 +28,24 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState<{ id: string; seq: number } | null>(null);
 
   const lastModelRevisionRef = useRef<string | null>(null);
+  const refreshId = useRef(0);
 
-  const refreshData = useCallback(async (forceModel = false) => {
+  const refreshData = useCallback(async () => {
+    const request = ++refreshId.current;
     const ws = await fetchWorkspace();
-    setWorkspace(ws);
+    if (request !== refreshId.current) return;
     const nextRevision = ws.modelRevision ?? null;
-    if (forceModel || lastModelRevisionRef.current === null || nextRevision !== lastModelRevisionRef.current) {
-      const model = await fetchModel();
+    if (ws.modelDiagnostics.some((d) => d.code === 'MODEL_UNAVAILABLE')) {
+      setRawModel(null);
+      lastModelRevisionRef.current = null;
+    } else if (lastModelRevisionRef.current === null || nextRevision !== lastModelRevisionRef.current) {
+      const model = await fetchModel(ws.modelRevision);
+      if (request !== refreshId.current) return;
       setRawModel(model);
       lastModelRevisionRef.current = nextRevision;
     }
+    setWorkspace(ws);
+    setLoadError(null);
   }, []);
 
   useEffect(() => {
@@ -55,14 +63,16 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      refreshId.current++;
       clearInterval(interval);
     };
   }, [refreshData]);
 
-  const { views, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport } = useMemo(() => {
+  const { views, nativeModel, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport } = useMemo(() => {
     if (!rawModel) {
       return {
         views: [],
+        nativeModel: null,
         diffItems: [],
         latestChangedSet: new Set<string>(),
         latestAddedSet: new Set<string>(),
@@ -70,8 +80,8 @@ export default function App() {
         hasLatestReport: false
       };
     }
-    return parseLikeC4Model(rawModel, workspace?.latestReport ?? null);
-  }, [rawModel, workspace?.latestReport]);
+    return parseLikeC4Model(rawModel, workspace?.latestReport ?? null, Boolean(workspace?.status.tracking.runs.length));
+  }, [rawModel, workspace?.latestReport?.runId, workspace?.status.tracking.runs.length]);
 
   useEffect(() => {
     if (views.length > 0 && !views.some((v) => v.id === activeViewId)) {
@@ -137,7 +147,7 @@ export default function App() {
 
   async function handlePlanSync() {
     const res = await triggerPlanSync();
-    await refreshData(true);
+    await refreshData();
     return { noOp: res.noOp, reason: res.reason };
   }
 
@@ -145,7 +155,7 @@ export default function App() {
     return <div className="app-status error">{loadError}</div>;
   }
 
-  if (!workspace || !rawModel) {
+  if (!workspace) {
     return <div className="app-status">{m.app.loading}</div>;
   }
 
@@ -164,7 +174,7 @@ export default function App() {
       {workspace.modelStale && (
         <div className="stale-banner">
           <span>
-            {workspace.modelDiagnostics[0]?.code === 'MODEL_UNPUBLISHED_CHANGES'
+            {!nativeModel ? m.app.modelUnavailable : workspace.modelDiagnostics[0]?.code === 'MODEL_UNPUBLISHED_CHANGES'
               ? m.app.unpublishedModelBanner
               : m.app.staleModelBanner}
           </span>
@@ -199,9 +209,9 @@ export default function App() {
           onPlanSync={handlePlanSync}
         />
 
-        {activeView && (
+        {activeView && nativeModel ? (
           <DiagramCanvas
-            rawModel={rawModel}
+            rawModel={nativeModel}
             view={activeView}
             selectedItemId={selectedItemId}
             focusRequest={focusRequest}
@@ -214,7 +224,7 @@ export default function App() {
             onSelectItem={handleSelectDiagramItem}
             onNavigateView={(id) => setActiveViewId(id)}
           />
-        )}
+        ) : <div className="diagram-status">{m.app.modelUnavailable}</div>}
 
         <InspectorSidebar
           diffItems={diffItems}

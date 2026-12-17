@@ -16,10 +16,16 @@ function collectValues(val: string, prev: string[]): string[] {
 }
 
 function parseIntOption(val: string): number {
-  if (!/^-?\d+$/.test(val)) {
-    throw new InvalidArgumentError(`Expected an integer, got "${val}".`);
+  if (!/^\d+$/.test(val) || !Number.isSafeInteger(Number(val))) {
+    throw new InvalidArgumentError(`Expected a nonnegative integer, got "${val}".`);
   }
   return Number.parseInt(val, 10);
+}
+
+function parsePositiveIntOption(val: string): number {
+  const n = parseIntOption(val);
+  if (!n) throw new InvalidArgumentError('Expected a positive integer.');
+  return n;
 }
 
 export function registerSyncCommands(program: Command): void {
@@ -119,8 +125,8 @@ export function registerSyncCommands(program: Command): void {
     .option('--path <file>', 'Filter diff to specific path(s)', collectValues, [])
     .option('--component <id>', 'Filter diff to files mapped to a C4 component ID')
     .option('--offset <n>', 'Line offset for patch pagination', parseIntOption)
-    .option('--max-lines <n>', 'Max lines to return', parseIntOption)
-    .option('--max-bytes <n>', 'Max bytes to return', parseIntOption)
+    .option('--max-lines <n>', 'Max lines to return', parsePositiveIntOption)
+    .option('--max-bytes <n>', 'Max bytes to return', parsePositiveIntOption)
     .option('--cursor <cursor>', 'Continuation cursor returned by a previous truncated page')
     .action(
       async (
@@ -157,7 +163,7 @@ export function registerSyncCommands(program: Command): void {
 
           if ('patch' in result) {
             if (result.patch) {
-              process.stdout.write(result.patch.endsWith('\n') ? result.patch : `${result.patch}\n`);
+              process.stdout.write(result.patch);
             }
             if (result.truncated) {
               if (result.nextOffset !== null) {
@@ -187,9 +193,9 @@ export function registerSyncCommands(program: Command): void {
     .option('--path <file>', 'File or directory path inside the repository')
     .option('--tree', 'List repository file tree at pinned SHA')
     .option('--doc <relPath>', 'Read snapshotted document from docs/context/')
-    .option('--start-line <n>', '1-based starting line', parseIntOption)
-    .option('--max-lines <n>', 'Max lines to read', parseIntOption)
-    .option('--max-bytes <n>', 'Max bytes to read', parseIntOption)
+    .option('--start-line <n>', '1-based starting line', parsePositiveIntOption)
+    .option('--max-lines <n>', 'Max file lines or tree entries to read', parsePositiveIntOption)
+    .option('--max-bytes <n>', 'Max file bytes to read', parsePositiveIntOption)
     .option('--cursor <cursor>', 'Continuation cursor returned by a previous truncated page')
     .action(
       async (
@@ -220,11 +226,11 @@ export function registerSyncCommands(program: Command): void {
               console.log(`${entry.type}\t${entry.path}`);
             }
             if (result.truncated) {
-              console.error(`[truncated: showing ${result.entries.length} of ${result.totalEntries} entries]`);
+              console.error(`[truncated: showing ${result.entries.length} of ${result.totalEntries} entries; pass --cursor ${result.nextCursor} to continue]`);
             }
           } else {
             if (result.content) {
-              process.stdout.write(result.content.endsWith('\n') ? result.content : `${result.content}\n`);
+              process.stdout.write(result.content);
             }
             if ('truncated' in result && result.truncated) {
               if (result.nextStartLine !== null) {

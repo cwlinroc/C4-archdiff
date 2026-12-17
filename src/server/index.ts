@@ -7,11 +7,9 @@ import { ArchdiffError } from '../core/errors.js';
 import { deleteIntentOverride, readIntentOverrides, writeIntentOverride } from '../core/intent.js';
 import {
   exportWorkingModelPreview,
-  readPublishedModelCache,
-  readPublishedModelMeta,
-  writePublishedModelCache
+  publishedModelMeta,
+  readVerifiedModel
 } from '../core/likec4.js';
-import { diffExportedModels, type ExportedModel } from '../core/model-diff.js';
 import {
   checkSync,
   finishSync,
@@ -19,9 +17,10 @@ import {
   listAllRuns,
   listReports,
   planSync,
+  restorePublishedModelCache,
   showSync
 } from '../core/sync.js';
-import { computeModelDirHash, sha256String, workspacePaths } from '../core/workspace.js';
+import { computeModelDirHash, workspacePaths } from '../core/workspace.js';
 import {
   DeleteIntentRequestSchema,
   EXIT_CODES,
@@ -61,9 +60,8 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
     }
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf-8').trim();
-  if (!raw) return undefined;
   try {
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
     return JSON.parse(raw) as unknown;
   } catch {
     throw new ArchdiffError('INVALID_JSON', 'Request body is not valid JSON.', EXIT_CODES.INVALID_INPUT);
@@ -99,60 +97,20 @@ function normalizeAndValidateLoopbackHost(rawHost: string): string {
   return normalized;
 }
 
-function isWriteOriginAllowed(
-  req: IncomingMessage,
-  actualPort: number,
-  allowedHosts: Set<string>
-): boolean {
-  const hostHeader = req.headers.host;
-  if (hostHeader) {
-    try {
-      const parsedHost = new URL(`http://${hostHeader}`);
-      const hostName = normalizeHostname(parsedHost.hostname);
-      const hostPort = parsedHost.port ? Number.parseInt(parsedHost.port, 10) : 80;
-      if (!allowedHosts.has(hostName) || hostPort !== actualPort) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== 'http:') return false;
-    const originHost = normalizeHostname(parsed.hostname);
-    const originPort = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
-    return allowedHosts.has(originHost) && originPort === actualPort;
-  } catch {
-    return false;
-  }
+function isApiRequestAllowed(req: IncomingMessage, allowedHosts: Set<string>): boolean {
+  const host = req.headers.host?.toLowerCase();
+  if (!host || !allowedHosts.has(host)) return false;
+  if (req.method === 'GET' || req.method === 'HEAD') return true;
+  // Non-browser clients may omit Origin. Browser writes must be same-origin.
+  return req.headers.origin === undefined || req.headers.origin === `http://${host}`;
 }
 
 interface ServerModelState {
-  initialized: boolean;
-  modelDirHash: string;
-  latestPublishedRunId: string | null;
-  publishedCacheStat: string | null;
-  workingValid: boolean;
-  workingError?: string;
+  key: string;
   previewModel: unknown | null;
-  publishedModel: unknown | null;
-  unpublishedDiff: boolean;
+  displayModel: unknown | null;
+  diagnostics: CheckDiagnostic[];
   modelRevision: string;
-}
-
-function statPublishedCache(cachePath: string): string | null {
-  if (!fs.existsSync(cachePath)) return null;
-  const st = fs.statSync(cachePath);
-  return `${st.mtimeMs}:${st.size}`;
-}
-
-function hasModelDiff(publishedModel: unknown, previewModel: unknown): boolean {
-  const diff = diffExportedModels(publishedModel as ExportedModel, previewModel as ExportedModel);
-  return diff.addedIds.length > 0 || diff.modifiedIds.length > 0 || diff.removedIds.length > 0;
 }
 
 export interface ExplorerServerHandle {
@@ -170,120 +128,70 @@ export async function startExplorerServer(
   const webDistDir = getWebDistDir();
   const paths = workspacePaths(workspaceRoot);
 
-  const modelState: ServerModelState = {
-    initialized: false,
-    modelDirHash: '',
-    latestPublishedRunId: null,
-    publishedCacheStat: null,
-    workingValid: true,
-    previewModel: null,
-    publishedModel: null,
-    unpublishedDiff: false,
-    modelRevision: 'init'
-  };
+  let modelState: ServerModelState | undefined;
 
   const refreshModelState = (status: WorkspaceStatus): ServerModelState => {
-    const curModelDirHash = computeModelDirHash(paths.modelDir);
-    const latestPublishedRunId = status.tracking.runs.at(-1)?.runId ?? null;
-    const curCacheStat = statPublishedCache(paths.modelCache);
+    const hash = computeModelDirHash(paths.modelDir);
+    const run = status.tracking.runs.at(-1);
+    const meta = run && publishedModelMeta(workspaceRoot, run);
+    const baseline = !run ? status.activeRun?.plan : undefined;
+    const expected = meta?.exportSha256 ?? baseline?.hashes.startingModelHash;
+    const revision = `${run?.runId ?? (baseline ? `starting-${baseline.runId}` : 'draft')}:${expected ?? hash}`;
+    const cacheTime = fs.statSync(paths.modelCache, { throwIfNoEntry: false })?.mtimeMs;
+    const key = `${revision}:${hash}:${meta?.modelDirHash ?? ''}:${cacheTime ?? ''}`;
+    if (modelState?.key === key) return modelState;
 
-    if (
-      modelState.initialized &&
-      modelState.modelDirHash === curModelDirHash &&
-      modelState.latestPublishedRunId === latestPublishedRunId &&
-      modelState.publishedCacheStat === curCacheStat
-    ) {
-      return modelState;
+    // tracking.json is the publication marker. During an interrupted finish
+    // the shared cache may already contain the *next* run's bytes.
+    let displayModel = modelState?.modelRevision === revision ? modelState.displayModel : null;
+    if (!displayModel && run && meta && /^R\d+$/.test(run.runId)) {
+      displayModel = readVerifiedModel(paths.modelCache, meta.exportSha256)
+        ?? readVerifiedModel(path.join(paths.runsDir, run.runId, 'staged-model.json'), meta.exportSha256)
+        ?? readVerifiedModel(paths.previousModelCache, meta.exportSha256);
+    } else if (!displayModel && baseline) {
+      displayModel = readVerifiedModel(
+        path.join(workspaceRoot, baseline.startingModelPath), baseline.hashes.startingModelHash
+      );
     }
 
-    let publishedModel = readPublishedModelCache(workspaceRoot);
-    const publishedMeta = readPublishedModelMeta(workspaceRoot);
-
-    if (
-      latestPublishedRunId !== null &&
-      publishedModel &&
-      publishedMeta &&
-      publishedMeta.runId === latestPublishedRunId &&
-      publishedMeta.modelDirHash === curModelDirHash
-    ) {
-      modelState.initialized = true;
-      modelState.modelDirHash = curModelDirHash;
-      modelState.latestPublishedRunId = latestPublishedRunId;
-      modelState.publishedCacheStat = curCacheStat;
-      modelState.workingValid = true;
-      modelState.workingError = undefined;
-      modelState.previewModel = publishedModel;
-      modelState.publishedModel = publishedModel;
-      modelState.unpublishedDiff = false;
-      modelState.modelRevision = `${latestPublishedRunId}:${curCacheStat ?? 'none'}`;
-      return modelState;
-    }
-
-    if (!modelState.initialized || modelState.modelDirHash !== curModelDirHash) {
+    const diagnostics: CheckDiagnostic[] = [];
+    let previewModel = displayModel;
+    let modelRevision = revision;
+    if (!displayModel || hash !== meta?.modelDirHash) {
       const preview = exportWorkingModelPreview(workspaceRoot);
-      modelState.workingValid = preview.ok;
-      modelState.workingError = preview.error;
-      if (preview.ok && preview.model) {
-        modelState.previewModel = preview.model;
+      previewModel = preview.model;
+      if (!run && !baseline) {
+        displayModel = previewModel ?? modelState?.displayModel ?? null;
+        if (!previewModel && modelState) modelRevision = modelState.modelRevision;
+      } else if (run && meta && hash === meta.modelDirHash && preview.exportSha256 === expected && preview.rawJson) {
+        displayModel = previewModel;
+        restorePublishedModelCache(workspaceRoot, run.runId, preview.rawJson);
       }
-
-      if (latestPublishedRunId === null) {
-        if (preview.ok && preview.rawJson && preview.model) {
-          if (!status.activeRun || !publishedModel) {
-            writePublishedModelCache(workspaceRoot, preview.rawJson, {
-              runId: null,
-              modelDirHash: preview.modelDirHash,
-              exportSha256: preview.exportSha256 ?? sha256String(preview.rawJson)
-            });
-            publishedModel = preview.model;
-          }
-        }
-      } else if (!publishedModel && preview.ok && preview.rawJson && preview.model && !status.activeRun) {
-        writePublishedModelCache(workspaceRoot, preview.rawJson, {
-          runId: latestPublishedRunId,
-          modelDirHash: preview.modelDirHash,
-          exportSha256: preview.exportSha256 ?? sha256String(preview.rawJson)
+      if (!previewModel) {
+        diagnostics.push({ severity: 'error', code: 'MODEL_STALE', message: preview.error ?? 'Model export failed.' });
+      } else if (displayModel && (run ? hash !== meta?.modelDirHash : baseline && preview.exportSha256 !== expected)) {
+        diagnostics.push({
+          severity: 'warning',
+          code: 'MODEL_UNPUBLISHED_CHANGES',
+          message: `Working model has unpublished changes. Showing ${run ? `finished run ${run.runId}` : 'the starting diagram'}.`
         });
-        publishedModel = preview.model;
       }
     }
-
-    const updatedMeta = readPublishedModelMeta(workspaceRoot);
-    let unpublishedDiff = false;
-    if (latestPublishedRunId !== null && modelState.workingValid && publishedModel && modelState.previewModel) {
-      if (updatedMeta && updatedMeta.runId === latestPublishedRunId) {
-        unpublishedDiff =
-          updatedMeta.modelDirHash !== curModelDirHash && hasModelDiff(publishedModel, modelState.previewModel);
-      } else {
-        unpublishedDiff = hasModelDiff(publishedModel, modelState.previewModel);
-      }
+    if (!displayModel) {
+      diagnostics.unshift({
+        severity: 'error',
+        code: 'MODEL_UNAVAILABLE',
+        message: `No verified diagram available${run ? ` for ${run.runId}` : ''}. Restore the checked model inputs or finish a new sync.`
+      });
     }
-
-    const finalCacheStat = statPublishedCache(paths.modelCache);
-    modelState.initialized = true;
-    modelState.modelDirHash = curModelDirHash;
-    modelState.latestPublishedRunId = latestPublishedRunId;
-    modelState.publishedCacheStat = finalCacheStat;
-    modelState.publishedModel = publishedModel;
-    modelState.unpublishedDiff = unpublishedDiff;
-    modelState.modelRevision =
-      latestPublishedRunId !== null
-        ? `${latestPublishedRunId}:${finalCacheStat ?? 'none'}`
-        : `draft:${finalCacheStat ?? curModelDirHash}`;
-
+    modelState = { key, previewModel, displayModel, diagnostics, modelRevision };
     return modelState;
   };
 
   // Warm model state on startup (non-fatal if model is currently broken)
   refreshModelState(getWorkspaceStatus(workspaceRoot));
 
-  const allowedHosts = new Set<string>([host]);
-  if (host === 'localhost') {
-    allowedHosts.add('127.0.0.1');
-    allowedHosts.add('::1');
-  } else if (host === '127.0.0.1' || host === '::1') {
-    allowedHosts.add('localhost');
-  }
+  const allowedHosts = new Set<string>();
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -295,8 +203,8 @@ export async function startExplorerServer(
       const pathname = parsedUrl.pathname;
 
       if (pathname.startsWith('/api/')) {
-        if (method !== 'GET' && method !== 'HEAD' && !isWriteOriginAllowed(req, activePort, allowedHosts)) {
-          sendJson(res, 403, { error: 'Forbidden cross-origin or non-loopback write request' });
+        if (!isApiRequestAllowed(req, allowedHosts)) {
+          sendJson(res, 403, { error: 'Forbidden Host or cross-origin write request' });
           return;
         }
 
@@ -304,32 +212,14 @@ export async function startExplorerServer(
           const status = getWorkspaceStatus(workspaceRoot);
           const state = refreshModelState(status);
           const overrides = readIntentOverrides(workspaceRoot).overrides;
-          const reports = listReports(workspaceRoot);
-          const modelDiagnostics: CheckDiagnostic[] = !state.workingValid
-            ? [
-                {
-                  severity: 'error',
-                  code: 'MODEL_STALE',
-                  message: state.workingError ?? 'Current model/*.c4 failed validation/export.'
-                }
-              ]
-            : state.unpublishedDiff
-              ? [
-                  {
-                    severity: 'warning',
-                    code: 'MODEL_UNPUBLISHED_CHANGES',
-                    message: `Working model/*.c4 has unpublished changes relative to finished run ${state.latestPublishedRunId}; displaying last published diagram.`
-                  }
-                ]
-              : [];
-
+          const reports = listReports(workspaceRoot, status.tracking);
           const payload: ExplorerWorkspaceResponse = {
             status,
             overrides,
             reports,
-            latestReport: reports[0] ?? null,
-            modelStale: !state.workingValid || state.unpublishedDiff,
-            modelDiagnostics,
+            latestReport: reports.find((r) => r.runId === status.tracking.runs.at(-1)?.runId) ?? null,
+            modelStale: state.diagnostics.length > 0,
+            modelDiagnostics: state.diagnostics,
             modelRevision: state.modelRevision
           };
           sendJson(res, 200, payload);
@@ -340,9 +230,9 @@ export async function startExplorerServer(
           const state = refreshModelState(getWorkspaceStatus(workspaceRoot));
           const mode = parsedUrl.searchParams.get('mode');
           if (mode === 'preview') {
-            if (!state.workingValid || !state.previewModel) {
+            if (!state.previewModel) {
               sendJson(res, 503, {
-                error: state.workingError ?? 'Current working model/*.c4 failed validation/export.'
+                error: state.diagnostics.at(-1)?.message ?? 'Current working model/*.c4 failed validation/export.'
               });
               return;
             }
@@ -350,10 +240,15 @@ export async function startExplorerServer(
             return;
           }
 
-          const modelToServe = state.publishedModel ?? (state.workingValid ? state.previewModel : null);
+          const revision = parsedUrl.searchParams.get('revision');
+          if (revision !== null && revision !== state.modelRevision) {
+            sendJson(res, 409, { error: 'Model changed; refresh workspace first.' });
+            return;
+          }
+          const modelToServe = state.displayModel;
           if (!modelToServe) {
             sendJson(res, 503, {
-              error: state.workingError ?? 'No valid exported LikeC4 model available.'
+              error: state.diagnostics[0]?.message ?? 'No valid exported LikeC4 model available.'
             });
             return;
           }
@@ -388,7 +283,7 @@ export async function startExplorerServer(
 
         if (pathname === '/api/runs/plan' && method === 'POST') {
           const body = await readJsonBody(req);
-          const parsed = PlanRunRequestSchema.safeParse(body === undefined ? {} : body);
+          const parsed = PlanRunRequestSchema.safeParse(body);
           if (!parsed.success) {
             sendJson(res, 400, { error: parsed.error.message });
             return;
@@ -519,9 +414,12 @@ export async function startExplorerServer(
       EXIT_CODES.INVALID_INPUT
     );
   }
-  allowedHosts.add(boundAddress);
   const urlHost = boundAddress.includes(':') ? `[${boundAddress}]` : boundAddress;
-  const url = `http://${urlHost}:${port}`;
+  const url = new URL(`http://${urlHost}:${port}`).origin;
+  allowedHosts.add(new URL(url).host);
+  if (host === 'localhost' || boundAddress === '127.0.0.1' || boundAddress === '::1') {
+    allowedHosts.add(new URL(`http://localhost:${port}`).host);
+  }
 
   return {
     url,

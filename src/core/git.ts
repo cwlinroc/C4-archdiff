@@ -331,8 +331,8 @@ export function probeRepo(
         })
     : [];
 
-  const diffStat = runGit(repoPath, ['-c', 'core.quotePath=false', 'diff', '--stat', range]);
-  const nameStatusRaw = runGitRaw(repoPath, ['diff', '--name-status', '-z', range]);
+  const diffStat = readDiff(repoPath, range, '--stat').trimEnd();
+  const nameStatusRaw = runGitRaw(repoPath, ['diff', '--find-renames', '--name-status', '-z', range]);
   const changedFiles: Array<{ status: string; path: string; previousPath?: string }> = [];
   if (nameStatusRaw) {
     const tokens = nameStatusRaw.split('\0');
@@ -378,11 +378,11 @@ export function listTreeAtSha(
   sha: string,
   subPath?: string
 ): Array<{ mode: string; type: string; sha: string; path: string }> {
-  const args = ['ls-tree', '-r', '-z', sha];
+  const args = ['--literal-pathspecs', 'ls-tree', '-r', '-z', sha];
   if (subPath) {
     args.push('--', subPath);
   }
-  const raw = tryRunGitRaw(repoPath, args);
+  const raw = runGitRaw(repoPath, args);
   if (!raw) return [];
   return raw
     .split('\0')
@@ -412,11 +412,11 @@ function utf8SafePrefixLength(buf: Buffer, maxBytes: number): number {
     len--;
   }
   if (len === 0 && buf.length > 0) {
-    // maxBytes was smaller than the first multi-byte UTF-8 character; emit 1 full code point
-    len = 1;
-    while (len < buf.length && (buf[len]! & 0xc0) === 0x80) {
-      len++;
-    }
+    throw new ArchdiffError(
+      'PAGE_TOO_SMALL',
+      'The next UTF-8 character exceeds --max-bytes. Increase the limit to at least 4.',
+      EXIT_CODES.INVALID_INPUT
+    );
   }
   return len;
 }
@@ -465,7 +465,7 @@ function paginateText(
         lineIdx += 1;
         byteInLine = 0;
       }
-    } else if (byteInLine > 0) {
+    } else {
       throw new ArchdiffError(
         'INVALID_CURSOR',
         `Pagination cursor "${opts.cursor}" is out of range.`,
@@ -547,7 +547,7 @@ export function readFileAtSha(
   const spec = `${sha}:${normalized}`;
   let raw: string;
   try {
-    raw = runGitRaw(repoPath, ['show', spec]);
+    raw = runGitRaw(repoPath, ['cat-file', 'blob', spec]);
   } catch {
     throw new ArchdiffError(
       'GIT_FILE_NOT_FOUND',
@@ -582,6 +582,32 @@ export function readFileAtSha(
   };
 }
 
+// The caller has already resolved selectors to exact paths in the pinned diff.
+// An empty list means no matches; only undefined selects the whole range.
+function readDiff(
+  repoPath: string,
+  range: string,
+  format: '--stat' | '--unified=3',
+  paths?: string[]
+): string {
+  if (paths?.length === 0) return '';
+  return runGitRaw(repoPath, [
+    '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', '--find-renames',
+    '--no-ext-diff', '--no-textconv', format, range, '--', ...(paths ?? [])
+  ]);
+}
+
+export function readFilteredSummary(repoPath: string, range: string, paths: string[], commits: PlannedCommit[]) {
+  if (!paths.length) return { commits: [], diffStat: '' };
+  const ids = new Set(runGit(repoPath, [
+    '--literal-pathspecs', 'log', '--format=%H', range, '--', ...paths
+  ]).split('\n'));
+  return {
+    commits: commits.filter((commit) => ids.has(commit.sha)),
+    diffStat: readDiff(repoPath, range, '--stat', paths).trimEnd()
+  };
+}
+
 export function readDiffPatch(
   repoPath: string,
   fromSha: string,
@@ -599,11 +625,7 @@ export function readDiffPatch(
   nextCursor: string | null;
   patch: string;
 } {
-  const args = ['diff', '--unified=3', `${fromSha}..${toSha}`];
-  if (options.paths && options.paths.length > 0) {
-    args.push('--', ...options.paths);
-  }
-  const raw = runGitRaw(repoPath, args);
+  const raw = readDiff(repoPath, `${fromSha}..${toSha}`, '--unified=3', options.paths);
   const offset = Math.max(0, options.offset ?? 0);
   const maxLines = Math.max(1, options.maxLines ?? 300);
   const maxBytes = Math.max(1, options.maxBytes ?? 48_000);

@@ -2,10 +2,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { EXIT_CODES } from '../schemas/index.js';
+import { EXIT_CODES, RunStateSchema, type RunHistoryEntry } from '../schemas/index.js';
 import { PACKAGE_ROOT } from './assets.js';
 import { ArchdiffError } from './errors.js';
-import { atomicWriteFile, atomicWriteJson, computeModelDirHash, readTracking, sha256File, sha256String, workspacePaths } from './workspace.js';
+import { atomicWriteFile, atomicWriteJson, computeModelDirHash, sha256File, sha256String, workspacePaths } from './workspace.js';
 
 const require = createRequire(import.meta.url);
 
@@ -86,24 +86,36 @@ export interface PublishedModelMeta {
   exportSha256: string;
 }
 
-export function readPublishedModelCache(workspaceRoot: string): unknown | null {
-  const paths = workspacePaths(workspaceRoot);
-  if (!fs.existsSync(paths.modelCache)) return null;
+export function readVerifiedModel(file: string, expectedHash: string): unknown | null {
   try {
-    return JSON.parse(fs.readFileSync(paths.modelCache, 'utf-8')) as unknown;
+    const bytes = fs.readFileSync(file);
+    return sha256String(bytes) === expectedHash ? JSON.parse(bytes.toString('utf-8')) : null;
   } catch {
     return null;
   }
 }
 
-export function readPublishedModelMeta(workspaceRoot: string): PublishedModelMeta | null {
+export function publishedModelMeta(workspaceRoot: string, run: RunHistoryEntry): PublishedModelMeta | null {
+  const { runId, modelDirHash, exportSha256 } = run;
+  if (modelDirHash && exportSha256) return { runId, modelDirHash, exportSha256 };
+
+  // Pre-hash runs may still have a local checked state or a matching cache sidecar.
   const paths = workspacePaths(workspaceRoot);
-  if (!fs.existsSync(paths.modelCacheMeta)) return null;
+  if (!/^R\d+$/.test(runId)) return null;
+  try {
+    const file = path.join(paths.runsDir, runId, 'state.json');
+    const state = RunStateSchema.parse(JSON.parse(fs.readFileSync(file, 'utf-8')));
+    if (state.runId === runId && state.hashes) {
+      return { runId, modelDirHash: state.hashes.modelHash, exportSha256: state.hashes.stagedExportHash };
+    }
+  } catch {
+    // Local run state is optional.
+  }
   try {
     const raw = JSON.parse(fs.readFileSync(paths.modelCacheMeta, 'utf-8')) as Partial<PublishedModelMeta>;
-    if (typeof raw.modelDirHash !== 'string' || typeof raw.exportSha256 !== 'string') return null;
+    if (raw.runId !== runId || typeof raw.modelDirHash !== 'string' || typeof raw.exportSha256 !== 'string') return null;
     return {
-      runId: typeof raw.runId === 'string' ? raw.runId : null,
+      runId,
       modelDirHash: raw.modelDirHash,
       exportSha256: raw.exportSha256
     };
@@ -146,6 +158,9 @@ export function exportWorkingModelPreview(workspaceRoot: string): {
   }
 
   try {
+    if (computeModelDirHash(paths.modelDir) !== modelDirHash) {
+      throw new Error('Model inputs changed during preview export.');
+    }
     const rawJson = fs.readFileSync(tmpExport, 'utf-8');
     fs.mkdirSync(paths.localDir, { recursive: true });
     fs.renameSync(tmpExport, paths.previewModelCache);
@@ -166,46 +181,4 @@ export function exportWorkingModelPreview(workspaceRoot: string): {
       error: err instanceof Error ? err.message : 'Failed to read preview export'
     };
   }
-}
-
-export function ensureModelCache(workspaceRoot: string): {
-  ok: boolean;
-  model: unknown | null;
-  stale: boolean;
-  error?: string;
-} {
-  const paths = workspacePaths(workspaceRoot);
-  const preview = exportWorkingModelPreview(workspaceRoot);
-  const hasPublishedRuns = (() => {
-    try {
-      return readTracking(workspaceRoot).runs.length > 0;
-    } catch {
-      return false;
-    }
-  })();
-
-  if (!preview.ok || !preview.rawJson) {
-    return {
-      ok: false,
-      model: readPublishedModelCache(workspaceRoot),
-      stale: true,
-      error: preview.error
-    };
-  }
-
-  // Only populate model-cache.json when no published runs exist yet or cache is missing (fresh clone).
-  // Never overwrite an already-published model cache with unverified working edits.
-  if (!hasPublishedRuns || !fs.existsSync(paths.modelCache)) {
-    writePublishedModelCache(workspaceRoot, preview.rawJson, {
-      runId: null,
-      modelDirHash: preview.modelDirHash,
-      exportSha256: preview.exportSha256 ?? sha256String(preview.rawJson)
-    });
-  }
-
-  return {
-    ok: true,
-    model: readPublishedModelCache(workspaceRoot) ?? preview.model,
-    stale: false
-  };
 }

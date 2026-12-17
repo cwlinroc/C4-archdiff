@@ -41,6 +41,7 @@ export interface Messages {
     pageTitle: string;
     title: string;
     loading: string;
+    modelUnavailable: string;
     staleModelBanner: string;
     unpublishedModelBanner: string;
     activeRunDiagnosticsBanner: (runId: string, count: number) => string;
@@ -130,6 +131,7 @@ const en: Messages = {
     pageTitle: 'C4-archdiff Explorer',
     title: 'C4-archdiff Explorer',
     loading: 'Loading architecture workspace...',
+    modelUnavailable: 'No verified diagram is available.',
     staleModelBanner: 'Model validation failed; showing last published diagram.',
     unpublishedModelBanner: 'Working model has unpublished edits; showing last published diagram.',
     activeRunDiagnosticsBanner: (runId, count) =>
@@ -222,6 +224,7 @@ const zhTW: Messages = {
     pageTitle: 'C4-archdiff 架構探索器',
     title: 'C4-archdiff 架構探索器',
     loading: '正在載入架構工作區...',
+    modelUnavailable: '目前沒有可用的已驗證圖表。',
     staleModelBanner: '模型驗證失敗；目前顯示上次已發布的圖表。',
     unpublishedModelBanner: '工作區模型有尚未發布的變更；目前顯示上次已發布的圖表。',
     activeRunDiagnosticsBanner: (runId, count) =>

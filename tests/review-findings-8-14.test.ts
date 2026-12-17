@@ -3,11 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { LikeC4Model } from 'likec4/core/model';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as workspace from '../src/core/workspace.js';
 import { listTreeAtSha, probeRepo, readDiffPatch, readFileAtSha } from '../src/core/git.js';
 import { checkSync, diffSync, finishSync, planSync, readSync } from '../src/core/sync.js';
 import { startExplorerServer } from '../src/server/index.js';
-import type { ChangeBrief } from '../src/schemas/index.js';
+import type { ChangeBrief, ExplorerWorkspaceResponse } from '../src/schemas/index.js';
 import { getEdgeChangeStatus, getNodeChangeStatus, parseLikeC4Model, type RawLikeC4Model } from '../web/src/lib/likec4.js';
 import { CLI_BIN, commitFiles, initGitRepo, makeTempDir, parseCliJson, runCli } from './helpers.js';
 
@@ -41,6 +43,9 @@ ${extra}
   view index {
     title 'System Landscape'
     include *, payments.*
+    style element.tag = #modified {
+      color amber
+    }
     autoLayout TopBottom
   }
   view recent_changes {
@@ -239,14 +244,86 @@ describe('Review findings 8-14', () => {
         'utf-8'
       );
       expect(checkSync(wsDir, 'R2').ok).toBe(true);
+      // As on a fresh clone, R1's local run artifacts are no longer available.
+      fs.rmSync(path.join(wsDir, '.archdiff', 'runs', 'R1'), { recursive: true });
+      // The cache has been replaced, but R2 isn't published until tracking is replaced.
+      const failTracking = vi.spyOn(workspace, 'writeTracking').mockImplementationOnce(() => {
+        throw new Error('interrupted publication');
+      });
+      try {
+        expect(() => finishSync(wsDir, 'R2')).toThrow('interrupted publication');
+      } finally {
+        failTracking.mockRestore();
+      }
+      const restarted = await startExplorerServer(wsDir, { port: 0 });
+      try {
+        for (const server of [srv, restarted]) {
+          const status = await (await fetch(`${server.url}/api/workspace`)).json();
+          expect(status).toMatchObject({ latestReport: { runId: 'R1' }, modelStale: true });
+          const model = await (await fetch(`${server.url}/api/model`)).json();
+          expect(model).toMatchObject({ elements: { 'payments.orders_api': { title: 'Orders API v1' } } });
+        }
+      } finally {
+        await restarted.close();
+      }
       finishSync(wsDir, 'R2');
 
       const wsFinal = (await (await fetch(`${srv.url}/api/workspace`)).json()) as { modelStale: boolean };
       expect(wsFinal.modelStale).toBe(false);
-      const mFinal = (await (await fetch(`${srv.url}/api/model`)).json()) as {
-        elements: Record<string, { title: string }>;
-      };
+      const mFinal = (await (await fetch(`${srv.url}/api/model`)).json()) as RawLikeC4Model;
       expect(mFinal.elements['payments.orders_api']?.title).toBe('Orders API v2');
+      expect((await fetch(`${srv.url}/api/model?revision=${ws1.modelRevision}`)).status).toBe(409);
+
+      // Finding 9: a real no-impact finish retains historical tags in the source.
+      const sha3 = commitFiles(repoDir, { 'README.md': 'Docs only\n' }, 'docs');
+      const plan3 = planSync(wsDir).plan!;
+      fs.writeFileSync(path.join(wsDir, plan3.draftReportPath), JSON.stringify({
+        ...JSON.parse(makeBootstrapDraft('R3', 'api', sha3, 'README.md')),
+        kind: 'diff',
+        headline: 'Docs only',
+        findings: [],
+        inputOutcomes: [{
+          inputType: 'repo', id: 'api', status: 'no-architecture-impact', reason: 'Docs only',
+          evidence: [{ kind: 'commit', repo: 'api', sha: sha3 }]
+        }]
+      }));
+      expect(checkSync(wsDir, 'R3').ok).toBe(true);
+      finishSync(wsDir, 'R3');
+      const ws3 = await (await fetch(`${srv.url}/api/workspace`)).json() as ExplorerWorkspaceResponse;
+      const raw = await (await fetch(`${srv.url}/api/model`)).json() as RawLikeC4Model;
+      expect(ws3.latestReport?.runId).toBe('R3');
+      expect(raw.views.recent_changes.nodes.length).toBeGreaterThan(0);
+      const parsed = parseLikeC4Model(raw, ws3.latestReport);
+      expect(parsed.diffItems).toEqual([]);
+      const native = LikeC4Model.create(parsed.nativeModel as Parameters<typeof LikeC4Model.create>[0]);
+      expect([...native.view('recent_changes').nodes()]).toEqual([]);
+      const orders = (model: RawLikeC4Model) => model.views.index.nodes.find((n) => n.modelRef === 'payments.orders_api');
+      expect(orders(raw)?.color).toBe('amber');
+      expect(orders(parsed.nativeModel)?.color).toBe('primary');
+      expect(orders(parsed.nativeModel)?.tags).not.toContain('modified');
+
+      // View-only edits also change the diagram, even if no model element changed.
+      const views = path.join(wsDir, 'model', 'views.c4');
+      const original = fs.readFileSync(views, 'utf-8');
+      fs.writeFileSync(views, original.replace('System Landscape', 'Draft View'));
+      expect(await (await fetch(`${srv.url}/api/workspace`)).json()).toMatchObject({
+        modelStale: true,
+        modelDiagnostics: [{ code: 'MODEL_UNPUBLISHED_CHANGES' }]
+      });
+
+      // A clone has no local cache or run state. Only the finished inputs can be rebuilt.
+      fs.rmSync(path.join(wsDir, '.archdiff'), { recursive: true });
+      const clone = await startExplorerServer(wsDir, { port: 0 });
+      try {
+        expect((await fetch(`${clone.url}/api/model`)).status).toBe(503);
+        expect((await fetch(`${clone.url}/api/model?mode=preview`)).status).toBe(200);
+        fs.writeFileSync(views, original);
+        expect(await (await fetch(`${clone.url}/api/model`)).json()).toMatchObject({
+          views: { index: { title: 'System Landscape' } }
+        });
+      } finally {
+        await clone.close();
+      }
     } finally {
       await srv.close();
     }
@@ -387,6 +464,11 @@ describe('Review findings 8-14', () => {
     };
     const parsedOther = parseLikeC4Model(rawModel, otherReport);
     expect(parsedOther.diffItems.map((d) => d.id)).toEqual(['sys.other']);
+    expect(parsedOther.nativeModel.views.recent_changes.nodes.map((n) => n.id)).toEqual(['n2']);
+    expect(parsedOther.nativeModel.views.recent_changes.edges).toEqual([]);
+    expect(parsedOther.nativeModel.elements['sys.old_added'].tags).not.toContain('added');
+    expect(parsedOther.nativeModel.relations.rel1.tags).not.toContain('modified');
+    expect(parseLikeC4Model(rawModel, null, true).diffItems).toEqual([]);
     expect(
       getNodeChangeStatus(
         rawModel.views.recent_changes!.nodes[0]!,
@@ -426,7 +508,8 @@ describe('Review findings 8-14', () => {
       repoDir,
       {
         'src/data.txt': updatedLines,
-        'src/long.txt': `header\n${longUtf8Line}footer\n`
+        'src/long.txt': `header\n${longUtf8Line}footer`,
+        'src/emoji.txt': '🎉'
       },
       'update data and add long utf8 line'
     );
@@ -475,6 +558,8 @@ describe('Review findings 8-14', () => {
     }
     expect(sawMidLineCursor).toBe(true);
     expect(reconstructedFile).toBe(fullFile.content);
+    expect(() => readFileAtSha(repoDir, sha2, 'src/emoji.txt', { maxBytes: 2 })).toThrow(/max-bytes/);
+    expect(() => readFileAtSha(repoDir, sha2, 'src/emoji.txt', { cursor: '99:0' })).toThrow(/cursor/);
 
     // 3. Plain CLI `sync read` prints truncation warning to stderr
     expect(runCli(['init', wsDir, '--name', 'f10', '--json'], base).exitCode).toBe(0);
@@ -488,6 +573,15 @@ describe('Review findings 8-14', () => {
     expect(readCli.status).toBe(0);
     expect(readCli.stderr).toContain('truncated');
     expect(readCli.stderr).toContain('--cursor');
+    const midLine = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'sync', 'read', plan.runId, '--repo', 'app', '--path', 'src/long.txt', '--max-bytes', '120', '--cursor', '1:0'],
+      { cwd: wsDir, encoding: 'utf-8' }
+    );
+    const continuation = midLine.stderr.match(/--cursor (\d+:\d+)/)?.[1];
+    expect(continuation).toBeTruthy();
+    const rest = runCli(['sync', 'read', plan.runId, '--repo', 'app', '--path', 'src/long.txt', '--cursor', continuation!], wsDir);
+    expect(readCli.stdout + midLine.stdout + rest.stdout).toBe(fullFile.content);
   });
 
   it('Finding 11: keeps .git/index untouched on mtime-only changes and handles UTF-8/renamed paths via -z', () => {
@@ -519,13 +613,14 @@ describe('Review findings 8-14', () => {
     fs.renameSync(trackedFile, path.join(repoDir, 'src', 'café-renamed.txt'));
     const sha2 = commitFiles(
       repoDir,
-      { 'src/café.txt': 'espresso\n' },
+      { 'src/café.txt': 'espresso\n', 'src/[x].txt': 'brackets\n', 'src/x.txt': 'x\n' },
       'add utf8 file and rename'
     );
 
     const tree = listTreeAtSha(repoDir, sha2);
     expect(tree.map((e) => e.path)).toContain('src/café.txt');
     expect(tree.map((e) => e.path)).toContain('src/café-renamed.txt');
+    expect(listTreeAtSha(repoDir, sha2, 'src/[x].txt').map((e) => e.path)).toEqual(['src/[x].txt']);
 
     const probe2 = probeRepo(repoDir, 'HEAD', sha1);
     const renameEntry = probe2.changedFiles.find((f) => f.path === 'src/café-renamed.txt');
@@ -538,6 +633,11 @@ describe('Review findings 8-14', () => {
     const plan = planSync(wsDir).plan!;
     const readRes = readSync(wsDir, plan.runId, { repo: 'app', path: 'src/café.txt' });
     expect('content' in readRes && readRes.content).toBe('espresso\n');
+    const first = readSync(wsDir, plan.runId, { repo: 'app', tree: true, maxLines: 2 });
+    expect(first).toMatchObject({ entries: tree.slice(0, 2), truncated: true, nextCursor: '2:0' });
+    expect(readSync(wsDir, plan.runId, { repo: 'app', tree: true, cursor: '2:0' })).toMatchObject({
+      entries: tree.slice(2), truncated: false, nextCursor: null
+    });
   });
 
   it('Finding 12: keeps --repo selection repo-only unless --docs is passed, and returns empty for unmatched --component', () => {
@@ -593,7 +693,8 @@ describe('Review findings 8-14', () => {
     finishSync(wsDir, 'R1');
 
     // Change api, ui, and unassociated notes.md
-    const apiSha2 = commitFiles(apiRepo, { 'src/orders.ts': 'export const a = 2;\n' }, 'api change');
+    fs.renameSync(path.join(apiRepo, 'src/orders.ts'), path.join(apiRepo, 'src/moved.ts'));
+    const apiSha2 = commitFiles(apiRepo, { 'src/[x].ts': 'literal\n', 'src/x.ts': 'unrelated\n' }, 'api change');
     commitFiles(uiRepo, { 'src/app.ts': 'export const u = 2;\n' }, 'ui change');
     fs.writeFileSync(path.join(wsDir, 'docs', 'context', 'notes.md'), '# Unassociated Note\nUpdated!\n', 'utf-8');
 
@@ -610,6 +711,19 @@ describe('Review findings 8-14', () => {
     const diffPatch = diffSync(wsDir, p2.runId, { repo: 'api', patch: true, component: 'nonexistent_comp' });
     expect('patch' in diffPatch && diffPatch.patch).toBe('');
     expect('returnedLines' in diffPatch && diffPatch.returnedLines).toBe(0);
+    expect(diffSummary).toMatchObject({ unmappedFiles: [], diffStat: '' });
+    const filtered = (filter: string, patch = true) =>
+      diffSync(wsDir, p2.runId, { repo: 'api', paths: [filter], patch });
+    expect(filtered('src/*.ts')).toMatchObject({ patch: '' });
+    expect(filtered('src/[x].ts')).toMatchObject({ patch: expect.stringContaining('+literal') });
+    expect(filtered('src/[x].ts', false)).toMatchObject({
+      unmappedFiles: ['src/[x].ts'],
+      diffStat: expect.stringContaining('1 file changed')
+    });
+    expect(filtered('src/orders.ts')).toMatchObject({ patch: expect.stringContaining('rename to src/moved.ts') });
+    expect(filtered('src/moved.ts')).toMatchObject({ patch: expect.stringContaining('rename from src/orders.ts') });
+    const plain = runCli(['sync', 'diff', p2.runId, '--repo', 'api', '--patch', '--max-bytes', '5'], wsDir);
+    expect(plain.stdout).toBe('diff ');
 
     // Finishing R2 leaves ui and notes.md checkpoints untouched
     const trackingBefore = JSON.parse(fs.readFileSync(path.join(wsDir, 'tracking.json'), 'utf-8')) as {
@@ -689,6 +803,10 @@ describe('Review findings 8-14', () => {
         body: 'null'
       });
       expect(nullJsonRes.status).toBe(400);
+      for (const body of ['', '  ', '[]', '{"unknown":true}', '{"repos":[]}']) {
+        const response = await fetch(`${srv.url}/api/runs/plan`, { method: 'POST', body });
+        expect(response.status, body).toBe(400);
+      }
       expect(fs.readdirSync(path.join(wsDir, '.archdiff', 'runs'))).toHaveLength(0);
 
       // Wrong-port loopback Origin -> 403
@@ -701,6 +819,14 @@ describe('Review findings 8-14', () => {
         body: JSON.stringify({ id: 'x', businessReason: 'bad' })
       });
       expect(wrongPortRes.status).toBe(403);
+      for (const origin of [`http://localhost:${srv.port}`, `${srv.url}/not-an-origin`]) {
+        const response = await fetch(`${srv.url}/api/intent`, {
+          method: 'POST',
+          headers: { Origin: origin },
+          body: JSON.stringify({ id: 'x', businessReason: 'bad' })
+        });
+        expect(response.status, origin).toBe(403);
+      }
 
       // Spoofed matching Host + Origin -> 403 (using node:http since fetch forbids custom Host)
       const spoofStatus = await new Promise<number>((resolve, reject) => {

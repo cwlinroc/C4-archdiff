@@ -38,6 +38,8 @@ export interface RawDiagramNode {
   parent: string | null;
   level: number;
   children: string[];
+  inEdges?: string[];
+  outEdges?: string[];
   title: string;
   modelRef?: string;
   shape?: string;
@@ -196,9 +198,11 @@ export function getEdgeChangeStatus(
 
 export function parseLikeC4Model(
   raw: RawLikeC4Model,
-  latestReport: ChangeBrief | null
+  latestReport: ChangeBrief | null,
+  hasFinishedRun = latestReport !== null
 ): {
   views: NormalizedView[];
+  nativeModel: RawLikeC4Model;
   diffItems: DiffItem[];
   latestChangedSet: Set<string>;
   latestAddedSet: Set<string>;
@@ -213,7 +217,7 @@ export function parseLikeC4Model(
     return a.id.localeCompare(b.id);
   });
 
-  const hasLatestReport = latestReport !== null;
+  const hasLatestReport = latestReport !== null || hasFinishedRun;
   const latestAddedSet = new Set<string>(latestReport?.changedModelIds.added ?? []);
   const latestModifiedSet = new Set<string>(latestReport?.changedModelIds.modified ?? []);
   if (!hasLatestReport) {
@@ -230,9 +234,23 @@ export function parseLikeC4Model(
   }
   const latestChangedSet = new Set<string>([...latestAddedSet, ...latestModifiedSet]);
 
+  // Native LikeC4 consumes the layouted export directly. Keep its view graph
+  // and tag-derived colors in sync with the Explorer, without editing the export.
+  function displayTags(tags: string[] | undefined, status: 'added' | 'modified' | null) {
+    const other = (tags ?? []).filter((tag) => tag !== 'added' && tag !== 'modified');
+    return status ? [...other, status] : other.filter((tag) => tag !== 'needs-intent');
+  }
+  function displayItems<T extends RawElement | RawRelation>(items: Record<string, T>): Record<string, T> {
+    return Object.fromEntries(Object.entries(items).map(([id, item]) => {
+      const status = latestAddedSet.has(id) ? 'added' : latestModifiedSet.has(id) ? 'modified' : null;
+      return [id, { ...item, tags: displayTags(item.tags, status) }];
+    }));
+  }
+  const nativeViews: Record<string, RawView> = {};
   const views: NormalizedView[] = rawViews.map((v) => {
     let nodes = v.nodes ?? [];
     let edges = v.edges ?? [];
+    let sequenceActors = v.sequenceLayout?.actors ?? [];
     if (v.id === 'recent_changes' && hasLatestReport) {
       edges = edges.filter(
         (edge) =>
@@ -258,7 +276,41 @@ export function parseLikeC4Model(
           cur = nodeById.get(cur.parent);
         }
       }
-      nodes = nodes.filter((n) => retainedNodeIds.has(n.id));
+      const retainedEdges = new Set(edges.map((edge) => edge.id));
+      nodes = nodes.filter((n) => retainedNodeIds.has(n.id)).map((node) => ({
+        ...node,
+        children: node.children.filter((id) => retainedNodeIds.has(id)),
+        inEdges: node.inEdges?.filter((id) => retainedEdges.has(id)),
+        outEdges: node.outEdges?.filter((id) => retainedEdges.has(id))
+      }));
+      sequenceActors = sequenceActors.filter((actor) => retainedNodeIds.has(actor.id));
+    }
+    if (hasLatestReport) {
+      nodes = nodes.map((node) => {
+        const status = getNodeChangeStatus(node, latestAddedSet, latestModifiedSet, true);
+        const oldColor = (node.color === 'green' && node.tags?.includes('added')) ||
+          (node.color === 'amber' && node.tags?.includes('modified'));
+        const baseColor = oldColor ? raw.elements[node.modelRef ?? node.id]?.style?.color ?? 'primary' : node.color;
+        return {
+          ...node,
+          tags: displayTags(node.tags, status),
+          color: status === 'added' ? 'green' : status === 'modified' ? 'amber' : baseColor
+        };
+      });
+      edges = edges.map((edge) => {
+        const status = getEdgeChangeStatus(edge, latestAddedSet, latestModifiedSet, true);
+        const oldColor = (edge.color === 'green' && edge.tags?.includes('added')) ||
+          (edge.color === 'amber' && edge.tags?.includes('modified'));
+        return {
+          ...edge,
+          tags: displayTags(edge.tags, status),
+          color: status === 'added' ? 'green' : status === 'modified' ? 'amber' : oldColor ? 'gray' : edge.color
+        };
+      });
+      nativeViews[v.id] = {
+        ...v, nodes, edges,
+        ...(v.sequenceLayout && { sequenceLayout: { ...v.sequenceLayout, actors: sequenceActors } })
+      };
     }
 
     return {
@@ -270,7 +322,7 @@ export function parseLikeC4Model(
       bounds: v.sequenceLayout?.bounds ?? v.bounds,
       nodes,
       edges,
-      sequenceActors: v.sequenceLayout?.actors ?? [],
+      sequenceActors,
       sequenceBounds: v.sequenceLayout?.bounds
     };
   });
@@ -346,5 +398,11 @@ export function parseLikeC4Model(
     return a.title.localeCompare(b.title);
   });
 
-  return { views, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport };
+  const nativeModel = hasLatestReport ? {
+    ...raw,
+    elements: displayItems(raw.elements ?? {}),
+    relations: displayItems(raw.relations ?? {}),
+    views: nativeViews
+  } : raw;
+  return { views, nativeModel, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport };
 }

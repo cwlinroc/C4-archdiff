@@ -14,7 +14,21 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:4173'
+      '/api': {
+        target: 'http://127.0.0.1:4173',
+        changeOrigin: true,
+        bypass(req) {
+          // Forward only same-origin requests from the local development UI.
+          const host = req.headers.host;
+          if (!['localhost', '127.0.0.1', '[::1]'].some((h) => host === `${h}:${req.socket.localPort}`)) {
+            return false;
+          }
+          if (req.headers.origin !== undefined) {
+            if (req.headers.origin !== `http://${host}`) return false;
+            req.headers.origin = 'http://127.0.0.1:4173';
+          }
+        }
+      }
     }
   }
 });

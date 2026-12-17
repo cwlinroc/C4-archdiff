@@ -32,6 +32,8 @@ From the JSON output, note:
 
 ### 2. Inspect Pinned Evidence
 
+For truncated trees, files, or patches, repeat the command with the same selectors and `--cursor <nextCursor>`. A page can end inside a line; use a line offset only when the CLI returns one. `--path` selects a literal path or directory, including either side of a rename. Combine it with `--component` to narrow that component's results.
+
 For **bootstrap** repos (`mode: "bootstrap"`):
 - List the repository tree: `c4ad sync read <runId> --repo <alias> --tree`
 - Read README, package manifests, entry points, key interfaces, and representative flows using:
@@ -40,8 +42,8 @@ For **bootstrap** repos (`mode: "bootstrap"`):
 
 For **forward-diff** repos (`mode: "forward-diff"`):
 - Inspect diff summary: `c4ad sync diff <runId> --repo <alias> --json`
-- Inspect bounded patches for relevant paths: `c4ad sync diff <runId> --repo <alias> --patch --path <path>` (continue truncated output with `--cursor <nextCursor>` or `--offset <nextOffset>`)
-- Read full context around changed files at the target SHA: `c4ad sync read <runId> --repo <alias> --path <path>` (continue truncated output with `--cursor <nextCursor>` or `--start-line <nextStartLine>`)
+- Inspect bounded patches for relevant paths: `c4ad sync diff <runId> --repo <alias> --patch --path <path>`
+- Read full context around changed files at the target SHA: `c4ad sync read <runId> --repo <alias> --path <path>`
 
 For **documents**:
 - Read snapshotted document text: `c4ad sync read <runId> --doc <relative-path>`

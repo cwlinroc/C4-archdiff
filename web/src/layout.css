@@ -27,6 +27,12 @@
   color: #fb7185;
 }
 
+.diagram-status {
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+
 .stale-banner {
   padding: 7px 16px;
   background: rgba(245, 158, 11, 0.14);

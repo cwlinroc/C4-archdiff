@@ -97,7 +97,7 @@ export const DeleteIntentRequestSchema = z.object({
 
 export const PlanRunRequestSchema = z
   .object({
-    repos: z.array(AliasSchema).optional(),
+    repos: z.array(AliasSchema).min(1).optional(),
     docsOnly: z.boolean().optional(),
     includeDocs: z.boolean().optional()
   })

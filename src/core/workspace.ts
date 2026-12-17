@@ -110,6 +110,7 @@ export function workspacePaths(root: string) {
     localState: path.join(localDir, 'local.json'),
     runsDir: path.join(localDir, 'runs'),
     modelCache: path.join(localDir, 'model-cache.json'),
+    previousModelCache: path.join(localDir, 'previous-model-cache.json'),
     modelCacheMeta: path.join(localDir, 'model-cache.meta.json'),
     previewModelCache: path.join(localDir, 'preview-model-cache.json'),
     finishLock: path.join(localDir, 'finish.lock')
