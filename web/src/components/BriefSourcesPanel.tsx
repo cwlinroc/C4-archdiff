@@ -224,6 +224,17 @@ export function BriefSourcesPanel({
                 <span>{m.brief.activeRunLabel}: {status.activeRun.plan.runId}</span>
                 <span className="run-state-pill">{status.activeRun.state.status}</span>
               </div>
+              {status.activeRun.state.diagnostics.length > 0 && (
+                <div className="active-run-diags">
+                  <div className="section-label">{m.brief.activeRunDiagnosticsLabel}</div>
+                  {status.activeRun.state.diagnostics.map((d, idx) => (
+                    <div key={`${d.code}-${idx}`} className="active-run-diag-item">
+                      <code>{d.code}</code>
+                      <span>{d.message}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
               <pre className="prompt-preview">{status.activeRun.plan.prompt}</pre>
               <button
                 type="button"

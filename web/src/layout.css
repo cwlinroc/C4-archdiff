@@ -39,6 +39,18 @@
   gap: 12px;
 }
 
+.active-run-banner {
+  padding: 7px 16px;
+  background: rgba(244, 63, 94, 0.14);
+  border-bottom: 1px solid rgba(244, 63, 94, 0.4);
+  color: #fecdd3;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 @media (max-width: 1180px) {
   .workspace-grid {
     grid-template-columns: 300px minmax(0, 1fr) 330px;

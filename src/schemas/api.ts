@@ -81,7 +81,8 @@ export const ExplorerWorkspaceResponseSchema = z.object({
   reports: z.array(ChangeBriefSchema),
   latestReport: ChangeBriefSchema.nullable(),
   modelStale: z.boolean(),
-  modelDiagnostics: z.array(CheckDiagnosticSchema)
+  modelDiagnostics: z.array(CheckDiagnosticSchema),
+  modelRevision: z.string().optional()
 });
 
 export const SaveIntentRequestSchema = z.object({
@@ -94,10 +95,13 @@ export const DeleteIntentRequestSchema = z.object({
   id: z.string().trim().min(1)
 });
 
-export const PlanRunRequestSchema = z.object({
-  repos: z.array(AliasSchema).optional(),
-  docsOnly: z.boolean().optional()
-});
+export const PlanRunRequestSchema = z
+  .object({
+    repos: z.array(AliasSchema).optional(),
+    docsOnly: z.boolean().optional(),
+    includeDocs: z.boolean().optional()
+  })
+  .strict();
 
 export type CliJsonEnvelope = z.infer<typeof CliJsonEnvelopeSchema>;
 export type RepoStatusSummary = z.infer<typeof RepoStatusSummarySchema>;

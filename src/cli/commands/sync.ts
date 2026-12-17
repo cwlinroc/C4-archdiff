@@ -28,7 +28,7 @@ export function registerSyncCommands(program: Command): void {
   sync
     .command('plan')
     .description('Pin changed repos and docs into a new immutable sync run')
-    .option('--repo <alias>', 'Restrict run to specific repository alias (repeatable)', collectValues, [])
+    .option('--repo <alias>', 'Restrict run to specific repository alias(es) only (repeatable; add --docs to also include docs)', collectValues, [])
     .option('--docs', 'Include docs only (when no --repo is given) or include docs with selected repos')
     .action(async (opts: { repo: string[]; docs?: boolean }) => {
       const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
@@ -121,6 +121,7 @@ export function registerSyncCommands(program: Command): void {
     .option('--offset <n>', 'Line offset for patch pagination', parseIntOption)
     .option('--max-lines <n>', 'Max lines to return', parseIntOption)
     .option('--max-bytes <n>', 'Max bytes to return', parseIntOption)
+    .option('--cursor <cursor>', 'Continuation cursor returned by a previous truncated page')
     .action(
       async (
         runId: string,
@@ -132,6 +133,7 @@ export function registerSyncCommands(program: Command): void {
           offset?: number;
           maxLines?: number;
           maxBytes?: number;
+          cursor?: string;
         }
       ) => {
         const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
@@ -145,7 +147,8 @@ export function registerSyncCommands(program: Command): void {
             component: opts.component,
             offset: opts.offset,
             maxLines: opts.maxLines,
-            maxBytes: opts.maxBytes
+            maxBytes: opts.maxBytes,
+            cursor: opts.cursor
           });
           if (jsonMode) {
             await printJsonSuccess('sync diff', result);
@@ -153,11 +156,19 @@ export function registerSyncCommands(program: Command): void {
           }
 
           if ('patch' in result) {
-            console.log(result.patch);
+            if (result.patch) {
+              process.stdout.write(result.patch.endsWith('\n') ? result.patch : `${result.patch}\n`);
+            }
             if (result.truncated) {
-              console.error(
-                `\n[truncated at ${result.returnedLines} lines; pass --offset ${result.offset + result.returnedLines} to continue]`
-              );
+              if (result.nextOffset !== null) {
+                console.error(
+                  `\n[truncated after ${result.returnedLines} line(s) (${result.returnedBytes} bytes); pass --offset ${result.nextOffset} or --cursor ${result.nextCursor} to continue]`
+                );
+              } else {
+                console.error(
+                  `\n[truncated mid-line (${result.returnedBytes} bytes); pass --cursor ${result.nextCursor} to continue]`
+                );
+              }
             }
           } else {
             console.log(`Diff ${result.alias} (${result.mode}) ${result.fromSha ?? 'none'}..${result.toSha}`);
@@ -179,6 +190,7 @@ export function registerSyncCommands(program: Command): void {
     .option('--start-line <n>', '1-based starting line', parseIntOption)
     .option('--max-lines <n>', 'Max lines to read', parseIntOption)
     .option('--max-bytes <n>', 'Max bytes to read', parseIntOption)
+    .option('--cursor <cursor>', 'Continuation cursor returned by a previous truncated page')
     .action(
       async (
         runId: string,
@@ -190,6 +202,7 @@ export function registerSyncCommands(program: Command): void {
           startLine?: number;
           maxLines?: number;
           maxBytes?: number;
+          cursor?: string;
         }
       ) => {
         const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
@@ -210,7 +223,20 @@ export function registerSyncCommands(program: Command): void {
               console.error(`[truncated: showing ${result.entries.length} of ${result.totalEntries} entries]`);
             }
           } else {
-            console.log(result.content);
+            if (result.content) {
+              process.stdout.write(result.content.endsWith('\n') ? result.content : `${result.content}\n`);
+            }
+            if ('truncated' in result && result.truncated) {
+              if (result.nextStartLine !== null) {
+                console.error(
+                  `\n[truncated after ${result.returnedLines} line(s) (${result.returnedBytes} bytes); pass --start-line ${result.nextStartLine} or --cursor ${result.nextCursor} to continue]`
+                );
+              } else {
+                console.error(
+                  `\n[truncated mid-line (${result.returnedBytes} bytes); pass --cursor ${result.nextCursor} to continue]`
+                );
+              }
+            }
           }
         } catch (err) {
           await handleCliError('sync read', err, jsonMode);

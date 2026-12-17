@@ -24,7 +24,7 @@ views {
 
   view recent_changes {
     title 'Latest Architectural Changes'
-    description 'Filtered view highlighting #added and #modified elements and relationships'
+    description 'Filtered view highlighting #added and #modified elements and relationships (scoped to the latest brief in the Explorer)'
 
     include
       * where tag is #added or tag is #modified,

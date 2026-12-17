@@ -9,11 +9,13 @@ import {
   type PointerEvent
 } from 'react';
 import { useI18n } from '../lib/i18n/context';
-import type {
-  NormalizedView,
-  RawDiagramEdge,
-  RawDiagramNode,
-  RawLikeC4Model
+import {
+  getEdgeChangeStatus,
+  getNodeChangeStatus,
+  type NormalizedView,
+  type RawDiagramEdge,
+  type RawDiagramNode,
+  type RawLikeC4Model
 } from '../lib/likec4';
 import './DiagramCanvas.css';
 
@@ -26,6 +28,9 @@ interface DiagramCanvasProps {
   focusRequest: { id: string; seq: number } | null;
   highlightChangesOnly: boolean;
   latestChangedSet: Set<string>;
+  latestAddedSet: Set<string>;
+  latestModifiedSet: Set<string>;
+  hasLatestReport: boolean;
   resolvedReasons: Record<string, string>;
   onSelectItem: (id: string | null) => void;
   onNavigateView: (viewId: string) => void;
@@ -41,11 +46,14 @@ function hasTag(tags: string[] | undefined, tag: string): boolean {
   return (tags ?? []).includes(tag);
 }
 
-function nodeColors(node: RawDiagramNode): { fill: string; stroke: string; badge: string } {
-  if (hasTag(node.tags, 'added')) {
+function nodeColors(
+  node: RawDiagramNode,
+  changeStatus: 'added' | 'modified' | null
+): { fill: string; stroke: string; badge: string } {
+  if (changeStatus === 'added') {
     return { fill: 'rgba(22, 163, 74, 0.16)', stroke: '#22c55e', badge: '#22c55e' };
   }
-  if (hasTag(node.tags, 'modified')) {
+  if (changeStatus === 'modified') {
     return { fill: 'rgba(217, 119, 6, 0.16)', stroke: '#f59e0b', badge: '#f59e0b' };
   }
   if (node.children.length > 0) {
@@ -63,9 +71,9 @@ function nodeColors(node: RawDiagramNode): { fill: string; stroke: string; badge
   return { fill: 'rgba(30, 58, 138, 0.22)', stroke: '#3b82f6', badge: '#60a5fa' };
 }
 
-function edgeStroke(edge: RawDiagramEdge): string {
-  if (hasTag(edge.tags, 'added')) return '#22c55e';
-  if (hasTag(edge.tags, 'modified')) return '#f59e0b';
+function edgeStroke(changeStatus: 'added' | 'modified' | null): string {
+  if (changeStatus === 'added') return '#22c55e';
+  if (changeStatus === 'modified') return '#f59e0b';
   return '#64748b';
 }
 
@@ -86,6 +94,9 @@ export function DiagramCanvas({
   focusRequest,
   highlightChangesOnly,
   latestChangedSet,
+  latestAddedSet,
+  latestModifiedSet,
+  hasLatestReport,
   resolvedReasons,
   onSelectItem,
   onNavigateView
@@ -226,15 +237,17 @@ export function DiagramCanvas({
 
   function isNodeChanged(node: RawDiagramNode): boolean {
     const id = node.modelRef ?? node.id;
-    return latestChangedSet.has(id) || hasTag(node.tags, 'added') || hasTag(node.tags, 'modified');
+    return (
+      latestChangedSet.has(id) ||
+      getNodeChangeStatus(node, latestAddedSet, latestModifiedSet, hasLatestReport) !== null
+    );
   }
 
   function isEdgeChanged(edge: RawDiagramEdge): boolean {
     return (
       latestChangedSet.has(edge.id) ||
       (edge.relations ?? []).some((r) => latestChangedSet.has(r)) ||
-      hasTag(edge.tags, 'added') ||
-      hasTag(edge.tags, 'modified')
+      getEdgeChangeStatus(edge, latestAddedSet, latestModifiedSet, hasLatestReport) !== null
     );
   }
 
@@ -406,8 +419,11 @@ export function DiagramCanvas({
                   {view.sequenceActors.map((actor) => {
                     const node = view.nodes.find((n) => n.id === actor.id);
                     const cx = actor.x + actor.width / 2;
+                    const nodeChange = node
+                      ? getNodeChangeStatus(node, latestAddedSet, latestModifiedSet, hasLatestReport)
+                      : null;
                     const colors = node
-                      ? nodeColors(node)
+                      ? nodeColors(node, nodeChange)
                       : { fill: '#1e293b', stroke: '#475569', badge: '#94a3b8' };
                     return (
                       <g
@@ -449,9 +465,15 @@ export function DiagramCanvas({
                   })}
 
                   {sequenceSteps.map((step) => {
-                    const changed = isEdgeChanged(step.edge);
+                    const edgeChange = getEdgeChangeStatus(
+                      step.edge,
+                      latestAddedSet,
+                      latestModifiedSet,
+                      hasLatestReport
+                    );
+                    const changed = edgeChange !== null || isEdgeChanged(step.edge);
                     const dimmed = highlightChangesOnly && !changed;
-                    const color = edgeStroke(step.edge);
+                    const color = edgeStroke(edgeChange);
                     const midX = (step.x1 + step.x2) / 2;
                     return (
                       <g
@@ -471,9 +493,9 @@ export function DiagramCanvas({
                           stroke={isSelected(step.edge.id, step.edge.relations) ? '#60a5fa' : color}
                           strokeWidth="2.5"
                           markerEnd={
-                            hasTag(step.edge.tags, 'added')
+                            edgeChange === 'added'
                               ? 'url(#arrow-added)'
-                              : hasTag(step.edge.tags, 'modified')
+                              : edgeChange === 'modified'
                                 ? 'url(#arrow-modified)'
                                 : 'url(#arrow-default)'
                           }
@@ -496,10 +518,16 @@ export function DiagramCanvas({
               ) : (
                 <>
                   {sortedNodes.map((node) => {
-                    const changed = isNodeChanged(node);
+                    const nodeChange = getNodeChangeStatus(
+                      node,
+                      latestAddedSet,
+                      latestModifiedSet,
+                      hasLatestReport
+                    );
+                    const changed = nodeChange !== null || isNodeChanged(node);
                     const needsIntent = itemNeedsIntent(node.modelRef ?? node.id, node.tags);
                     const dimmed = highlightChangesOnly && !changed && node.children.length === 0;
-                    const colors = nodeColors(node);
+                    const colors = nodeColors(node, nodeChange);
                     const selected = isSelected(node.modelRef ?? node.id);
                     return (
                       <g
@@ -582,7 +610,7 @@ export function DiagramCanvas({
                               width="76"
                               height="20"
                               rx="999"
-                              fill={hasTag(node.tags, 'added') ? '#16a34a' : '#d97706'}
+                              fill={nodeChange === 'added' ? '#16a34a' : '#d97706'}
                             />
                             <text
                               x={node.x + node.width - 50}
@@ -590,7 +618,7 @@ export function DiagramCanvas({
                               textAnchor="middle"
                               className="badge-text"
                             >
-                              {hasTag(node.tags, 'added') ? m.canvas.badgeAdded : m.canvas.badgeModified}
+                              {nodeChange === 'added' ? m.canvas.badgeAdded : m.canvas.badgeModified}
                             </text>
                           </>
                         )}
@@ -632,9 +660,15 @@ export function DiagramCanvas({
                   })}
 
                   {view.edges.map((edge) => {
-                    const changed = isEdgeChanged(edge);
+                    const edgeChange = getEdgeChangeStatus(
+                      edge,
+                      latestAddedSet,
+                      latestModifiedSet,
+                      hasLatestReport
+                    );
+                    const changed = edgeChange !== null || isEdgeChanged(edge);
                     const dimmed = highlightChangesOnly && !changed;
-                    const color = edgeStroke(edge);
+                    const color = edgeStroke(edgeChange);
                     const selected = isSelected(edge.id, edge.relations);
                     return (
                       <g
@@ -659,9 +693,9 @@ export function DiagramCanvas({
                           strokeWidth={selected || changed ? 2.6 : 1.7}
                           strokeDasharray={edge.line === 'dashed' && !changed ? '6 4' : undefined}
                           markerEnd={
-                            hasTag(edge.tags, 'added')
+                            edgeChange === 'added'
                               ? 'url(#arrow-added)'
-                              : hasTag(edge.tags, 'modified')
+                              : edgeChange === 'modified'
                                 ? 'url(#arrow-modified)'
                                 : 'url(#arrow-default)'
                           }

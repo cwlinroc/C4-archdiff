@@ -42,6 +42,8 @@ export interface Messages {
     title: string;
     loading: string;
     staleModelBanner: string;
+    unpublishedModelBanner: string;
+    activeRunDiagnosticsBanner: (runId: string, count: number) => string;
   };
   language: {
     label: string;
@@ -72,6 +74,7 @@ export interface Messages {
     copyPromptBtn: string;
     copiedPrompt: string;
     activeRunLabel: string;
+    activeRunDiagnosticsLabel: string;
     noChangesToPlan: string;
     unmappedFilesCount: (count: number) => string;
   };
@@ -127,7 +130,10 @@ const en: Messages = {
     pageTitle: 'C4-archdiff Explorer',
     title: 'C4-archdiff Explorer',
     loading: 'Loading architecture workspace...',
-    staleModelBanner: 'Model validation failed; showing last cached diagram.'
+    staleModelBanner: 'Model validation failed; showing last published diagram.',
+    unpublishedModelBanner: 'Working model has unpublished edits; showing last published diagram.',
+    activeRunDiagnosticsBanner: (runId, count) =>
+      `Active run ${runId} has ${count} check diagnostic(s)`
   },
   language: {
     label: 'Interface language'
@@ -158,6 +164,7 @@ const en: Messages = {
     copyPromptBtn: 'Copy Agent Prompt',
     copiedPrompt: 'Copied!',
     activeRunLabel: 'Active Run',
+    activeRunDiagnosticsLabel: 'Check Diagnostics',
     noChangesToPlan: 'All repositories and documents are already in sync.',
     unmappedFilesCount: (count) => `${count} unmapped`
   },
@@ -215,7 +222,10 @@ const zhTW: Messages = {
     pageTitle: 'C4-archdiff 架構探索器',
     title: 'C4-archdiff 架構探索器',
     loading: '正在載入架構工作區...',
-    staleModelBanner: '模型驗證失敗；目前顯示上次快取的圖表。'
+    staleModelBanner: '模型驗證失敗；目前顯示上次已發布的圖表。',
+    unpublishedModelBanner: '工作區模型有尚未發布的變更；目前顯示上次已發布的圖表。',
+    activeRunDiagnosticsBanner: (runId, count) =>
+      `進行中同步 ${runId} 有 ${count} 項檢查診斷`
   },
   language: {
     label: '介面語言'
@@ -246,6 +256,7 @@ const zhTW: Messages = {
     copyPromptBtn: '複製代理提示詞',
     copiedPrompt: '已複製！',
     activeRunLabel: '進行中同步',
+    activeRunDiagnosticsLabel: '檢查診斷',
     noChangesToPlan: '所有儲存庫與文件皆已同步。',
     unmappedFilesCount: (count) => `${count} 未對應`
   },

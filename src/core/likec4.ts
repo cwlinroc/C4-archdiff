@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EXIT_CODES } from '../schemas/index.js';
 import { PACKAGE_ROOT } from './assets.js';
 import { ArchdiffError } from './errors.js';
-import { sha256File, workspacePaths } from './workspace.js';
+import { atomicWriteFile, atomicWriteJson, computeModelDirHash, readTracking, sha256File, sha256String, workspacePaths } from './workspace.js';
 
 const require = createRequire(import.meta.url);
 
@@ -80,6 +80,94 @@ export function exportModelJson(
   }
 }
 
+export interface PublishedModelMeta {
+  runId: string | null;
+  modelDirHash: string;
+  exportSha256: string;
+}
+
+export function readPublishedModelCache(workspaceRoot: string): unknown | null {
+  const paths = workspacePaths(workspaceRoot);
+  if (!fs.existsSync(paths.modelCache)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(paths.modelCache, 'utf-8')) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export function readPublishedModelMeta(workspaceRoot: string): PublishedModelMeta | null {
+  const paths = workspacePaths(workspaceRoot);
+  if (!fs.existsSync(paths.modelCacheMeta)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(paths.modelCacheMeta, 'utf-8')) as Partial<PublishedModelMeta>;
+    if (typeof raw.modelDirHash !== 'string' || typeof raw.exportSha256 !== 'string') return null;
+    return {
+      runId: typeof raw.runId === 'string' ? raw.runId : null,
+      modelDirHash: raw.modelDirHash,
+      exportSha256: raw.exportSha256
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writePublishedModelCache(
+  workspaceRoot: string,
+  rawJson: string,
+  meta: PublishedModelMeta
+): void {
+  const paths = workspacePaths(workspaceRoot);
+  fs.mkdirSync(paths.localDir, { recursive: true });
+  atomicWriteFile(paths.modelCache, rawJson);
+  atomicWriteJson(paths.modelCacheMeta, meta);
+}
+
+export function exportWorkingModelPreview(workspaceRoot: string): {
+  ok: boolean;
+  model: unknown | null;
+  rawJson?: string;
+  exportSha256?: string;
+  modelDirHash: string;
+  error?: string;
+} {
+  const paths = workspacePaths(workspaceRoot);
+  const modelDirHash = computeModelDirHash(paths.modelDir);
+  const tmpExport = path.join(paths.localDir, `model-preview-${process.pid}-${Date.now()}.json`);
+  const val = validateModel(paths.modelDir);
+  if (!val.ok) {
+    return { ok: false, model: null, modelDirHash, error: val.error };
+  }
+
+  const exp = exportModelJson(paths.modelDir, tmpExport);
+  if (!exp.ok) {
+    if (fs.existsSync(tmpExport)) fs.rmSync(tmpExport, { force: true });
+    return { ok: false, model: null, modelDirHash, error: exp.error };
+  }
+
+  try {
+    const rawJson = fs.readFileSync(tmpExport, 'utf-8');
+    fs.mkdirSync(paths.localDir, { recursive: true });
+    fs.renameSync(tmpExport, paths.previewModelCache);
+    const model = JSON.parse(rawJson) as unknown;
+    return {
+      ok: true,
+      model,
+      rawJson,
+      exportSha256: exp.sha256,
+      modelDirHash
+    };
+  } catch (err) {
+    if (fs.existsSync(tmpExport)) fs.rmSync(tmpExport, { force: true });
+    return {
+      ok: false,
+      model: null,
+      modelDirHash,
+      error: err instanceof Error ? err.message : 'Failed to read preview export'
+    };
+  }
+}
+
 export function ensureModelCache(workspaceRoot: string): {
   ok: boolean;
   model: unknown | null;
@@ -87,26 +175,37 @@ export function ensureModelCache(workspaceRoot: string): {
   error?: string;
 } {
   const paths = workspacePaths(workspaceRoot);
-  const tmpExport = path.join(paths.localDir, `model-check-${process.pid}.json`);
-  const val = validateModel(paths.modelDir);
-  if (!val.ok) {
-    const cached = fs.existsSync(paths.modelCache)
-      ? (JSON.parse(fs.readFileSync(paths.modelCache, 'utf-8')) as unknown)
-      : null;
-    return { ok: false, model: cached, stale: true, error: val.error };
+  const preview = exportWorkingModelPreview(workspaceRoot);
+  const hasPublishedRuns = (() => {
+    try {
+      return readTracking(workspaceRoot).runs.length > 0;
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!preview.ok || !preview.rawJson) {
+    return {
+      ok: false,
+      model: readPublishedModelCache(workspaceRoot),
+      stale: true,
+      error: preview.error
+    };
   }
 
-  const exp = exportModelJson(paths.modelDir, tmpExport);
-  if (!exp.ok) {
-    if (fs.existsSync(tmpExport)) fs.rmSync(tmpExport, { force: true });
-    const cached = fs.existsSync(paths.modelCache)
-      ? (JSON.parse(fs.readFileSync(paths.modelCache, 'utf-8')) as unknown)
-      : null;
-    return { ok: false, model: cached, stale: true, error: exp.error };
+  // Only populate model-cache.json when no published runs exist yet or cache is missing (fresh clone).
+  // Never overwrite an already-published model cache with unverified working edits.
+  if (!hasPublishedRuns || !fs.existsSync(paths.modelCache)) {
+    writePublishedModelCache(workspaceRoot, preview.rawJson, {
+      runId: null,
+      modelDirHash: preview.modelDirHash,
+      exportSha256: preview.exportSha256 ?? sha256String(preview.rawJson)
+    });
   }
 
-  fs.mkdirSync(paths.localDir, { recursive: true });
-  fs.renameSync(tmpExport, paths.modelCache);
-  const model = JSON.parse(fs.readFileSync(paths.modelCache, 'utf-8')) as unknown;
-  return { ok: true, model, stale: false };
+  return {
+    ok: true,
+    model: readPublishedModelCache(workspaceRoot) ?? preview.model,
+    stale: false
+  };
 }

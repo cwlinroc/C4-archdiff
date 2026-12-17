@@ -11,6 +11,7 @@ export const PlannedCommitSchema = z.object({
 export const PlannedChangedFileSchema = z.object({
   status: z.string().min(1),
   path: z.string().min(1),
+  previousPath: z.string().min(1).optional(),
   components: z.array(z.string())
 });
 

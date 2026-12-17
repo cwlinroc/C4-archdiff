@@ -158,6 +158,42 @@ function viewSortWeight(v: RawView): number {
   return 2;
 }
 
+export function getNodeChangeStatus(
+  node: RawDiagramNode,
+  latestAddedSet: Set<string>,
+  latestModifiedSet: Set<string>,
+  hasLatestReport: boolean
+): 'added' | 'modified' | null {
+  const id = node.modelRef ?? node.id;
+  if (hasLatestReport) {
+    if (latestAddedSet.has(id)) return 'added';
+    if (latestModifiedSet.has(id)) return 'modified';
+    return null;
+  }
+  const tags = node.tags ?? [];
+  if (tags.includes('added')) return 'added';
+  if (tags.includes('modified')) return 'modified';
+  return null;
+}
+
+export function getEdgeChangeStatus(
+  edge: RawDiagramEdge,
+  latestAddedSet: Set<string>,
+  latestModifiedSet: Set<string>,
+  hasLatestReport: boolean
+): 'added' | 'modified' | null {
+  const relations = edge.relations ?? [];
+  if (hasLatestReport) {
+    if (latestAddedSet.has(edge.id) || relations.some((r) => latestAddedSet.has(r))) return 'added';
+    if (latestModifiedSet.has(edge.id) || relations.some((r) => latestModifiedSet.has(r))) return 'modified';
+    return null;
+  }
+  const tags = edge.tags ?? [];
+  if (tags.includes('added')) return 'added';
+  if (tags.includes('modified')) return 'modified';
+  return null;
+}
+
 export function parseLikeC4Model(
   raw: RawLikeC4Model,
   latestReport: ChangeBrief | null
@@ -165,6 +201,9 @@ export function parseLikeC4Model(
   views: NormalizedView[];
   diffItems: DiffItem[];
   latestChangedSet: Set<string>;
+  latestAddedSet: Set<string>;
+  latestModifiedSet: Set<string>;
+  hasLatestReport: boolean;
 } {
   const rawViews = Object.values(raw.views ?? {});
   rawViews.sort((a, b) => {
@@ -174,33 +213,75 @@ export function parseLikeC4Model(
     return a.id.localeCompare(b.id);
   });
 
-  const views: NormalizedView[] = rawViews.map((v) => ({
-    id: v.id,
-    type: v._type,
-    variant: v.variant ?? 'diagram',
-    title: v.title ?? v.id,
-    description: readText(v.description),
-    bounds: v.sequenceLayout?.bounds ?? v.bounds,
-    nodes: v.nodes ?? [],
-    edges: v.edges ?? [],
-    sequenceActors: v.sequenceLayout?.actors ?? [],
-    sequenceBounds: v.sequenceLayout?.bounds
-  }));
+  const hasLatestReport = latestReport !== null;
+  const latestAddedSet = new Set<string>(latestReport?.changedModelIds.added ?? []);
+  const latestModifiedSet = new Set<string>(latestReport?.changedModelIds.modified ?? []);
+  if (!hasLatestReport) {
+    for (const el of Object.values(raw.elements ?? {})) {
+      const tags = el.tags ?? [];
+      if (tags.includes('added')) latestAddedSet.add(el.id);
+      if (tags.includes('modified')) latestModifiedSet.add(el.id);
+    }
+    for (const rel of Object.values(raw.relations ?? {})) {
+      const tags = rel.tags ?? [];
+      if (tags.includes('added')) latestAddedSet.add(rel.id);
+      if (tags.includes('modified')) latestModifiedSet.add(rel.id);
+    }
+  }
+  const latestChangedSet = new Set<string>([...latestAddedSet, ...latestModifiedSet]);
 
-  const reportAdded = new Set(latestReport?.changedModelIds.added ?? []);
-  const reportModified = new Set(latestReport?.changedModelIds.modified ?? []);
-  const hasReportScopedChanges = reportAdded.size > 0 || reportModified.size > 0;
-  const latestChangedSet = new Set<string>([...reportAdded, ...reportModified]);
+  const views: NormalizedView[] = rawViews.map((v) => {
+    let nodes = v.nodes ?? [];
+    let edges = v.edges ?? [];
+    if (v.id === 'recent_changes' && hasLatestReport) {
+      edges = edges.filter(
+        (edge) =>
+          latestChangedSet.has(edge.id) ||
+          (edge.relations ?? []).some((r) => latestChangedSet.has(r))
+      );
+      const retainedNodeIds = new Set<string>();
+      for (const edge of edges) {
+        retainedNodeIds.add(edge.source);
+        retainedNodeIds.add(edge.target);
+      }
+      for (const node of nodes) {
+        const id = node.modelRef ?? node.id;
+        if (latestChangedSet.has(id) || retainedNodeIds.has(node.id)) {
+          retainedNodeIds.add(node.id);
+        }
+      }
+      const nodeById = new Map(nodes.map((n) => [n.id, n]));
+      for (const id of Array.from(retainedNodeIds)) {
+        let cur = nodeById.get(id);
+        while (cur?.parent) {
+          retainedNodeIds.add(cur.parent);
+          cur = nodeById.get(cur.parent);
+        }
+      }
+      nodes = nodes.filter((n) => retainedNodeIds.has(n.id));
+    }
+
+    return {
+      id: v.id,
+      type: v._type,
+      variant: v.variant ?? 'diagram',
+      title: v.title ?? v.id,
+      description: readText(v.description),
+      bounds: v.sequenceLayout?.bounds ?? v.bounds,
+      nodes,
+      edges,
+      sequenceActors: v.sequenceLayout?.actors ?? [],
+      sequenceBounds: v.sequenceLayout?.bounds
+    };
+  });
 
   const diffItems: DiffItem[] = [];
 
   for (const el of Object.values(raw.elements ?? {})) {
     const tags = el.tags ?? [];
-    const isAdded = hasReportScopedChanges ? reportAdded.has(el.id) : tags.includes('added');
-    const isModified = hasReportScopedChanges ? reportModified.has(el.id) : tags.includes('modified');
+    const isAdded = latestAddedSet.has(el.id);
+    const isModified = latestModifiedSet.has(el.id);
     if (!isAdded && !isModified) continue;
-
-    latestChangedSet.add(el.id);
 
     const viewIds = views
       .filter((view) => view.nodes.some((n) => n.modelRef === el.id || n.id === el.id))
@@ -225,11 +306,9 @@ export function parseLikeC4Model(
 
   for (const rel of Object.values(raw.relations ?? {})) {
     const tags = rel.tags ?? [];
-    const isAdded = hasReportScopedChanges ? reportAdded.has(rel.id) : tags.includes('added');
-    const isModified = hasReportScopedChanges ? reportModified.has(rel.id) : tags.includes('modified');
+    const isAdded = latestAddedSet.has(rel.id);
+    const isModified = latestModifiedSet.has(rel.id);
     if (!isAdded && !isModified) continue;
-
-    latestChangedSet.add(rel.id);
 
     const viewIds = views
       .filter((view) =>
@@ -267,5 +346,5 @@ export function parseLikeC4Model(
     return a.title.localeCompare(b.title);
   });
 
-  return { views, diffItems, latestChangedSet };
+  return { views, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport };
 }

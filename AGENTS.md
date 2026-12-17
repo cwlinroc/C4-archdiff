@@ -12,7 +12,7 @@ Use Node `>=22.23.3` and pnpm from the repository root. The CLI and React Explor
 
 - Run from source with `pnpm dev:cli --workspace <dir> status --json`. To create a scratch workspace, use `pnpm dev:cli init <dir> --json`; `init` takes a positional directory and defaults to the current directory.
 - `pnpm dev:cli --workspace <dir> ui` serves `dist/web`. For live edits, keep it running on the default port and run `pnpm exec vite --config web/vite.config.ts` separately. Vite proxies `/api` to `127.0.0.1:4173`.
-- `web/src/main.tsx` imports `app.css`; `App.tsx` imports a separate `App.css`. Preserve the casing.
+- `web/src/main.tsx` imports `global.css`; `App.tsx` imports a separate `layout.css`.
 
 ## Workspace contracts
 

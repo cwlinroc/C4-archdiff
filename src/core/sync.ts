@@ -32,12 +32,13 @@ import {
   verifyGitRoot,
   type RepoProbeResult
 } from './git.js';
-import { ensureModelCache, exportModelJson, resolveLikec4Bin, validateModel } from './likec4.js';
+import { exportModelJson, resolveLikec4Bin, validateModel, writePublishedModelCache } from './likec4.js';
 import { mapFilesWithRules } from './mapping.js';
 import { lintModelAndBrief, loadExportedModel } from './model-diff.js';
 import {
   atomicWriteFile,
   atomicWriteJson,
+  computeModelDirHash,
   readConfig,
   readLocalState,
   readTracking,
@@ -121,29 +122,6 @@ function allocateNextRunId(workspaceRoot: string, trackingRuns: Array<{ runId: s
     }
   }
   return `R${maxNum + 1}`;
-}
-
-function collectFilesRecursive(dir: string, baseDir: string, acc: string[]): void {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectFilesRecursive(full, baseDir, acc);
-    } else if (entry.isFile()) {
-      acc.push(path.relative(baseDir, full).split(path.sep).join('/'));
-    }
-  }
-}
-
-function computeModelDirHash(modelDir: string): string {
-  if (!fs.existsSync(modelDir)) return '';
-  const files: string[] = [];
-  collectFilesRecursive(modelDir, modelDir, files);
-  files.sort();
-  const parts = files.map((rel) => {
-    const buf = fs.readFileSync(path.join(modelDir, rel));
-    return `${rel}:${buf.length}:${sha256String(buf)}`;
-  });
-  return sha256String(parts.join('\n'));
 }
 
 export function addRepo(
@@ -414,13 +392,20 @@ export function runDoctor(workspaceRoot: string): { ok: boolean; checks: DoctorC
   });
 
   if (val.ok) {
-    const cache = ensureModelCache(workspaceRoot);
-    checks.push({
-      name: 'likec4-export',
-      ok: cache.ok,
-      detail: cache.ok ? 'Exported JSON model cache successfully' : cache.error ?? 'Export failed',
-      nextAction: cache.ok ? undefined : 'Fix LikeC4 export issues in model/*.c4.'
-    });
+    const tmpDoctorExport = path.join(paths.localDir, `doctor-export-${process.pid}-${Date.now()}.json`);
+    try {
+      const exp = exportModelJson(paths.modelDir, tmpDoctorExport);
+      checks.push({
+        name: 'likec4-export',
+        ok: exp.ok,
+        detail: exp.ok ? 'Exported JSON model successfully' : exp.error ?? 'Export failed',
+        nextAction: exp.ok ? undefined : 'Fix LikeC4 export issues in model/*.c4.'
+      });
+    } finally {
+      if (fs.existsSync(tmpDoctorExport)) {
+        fs.rmSync(tmpDoctorExport, { force: true });
+      }
+    }
   }
 
   // 4. Skill & AGENTS.md
@@ -474,7 +459,7 @@ export interface PlanSyncResult {
 
 export function planSync(
   workspaceRoot: string,
-  options: { repos?: string[]; docsOnly?: boolean } = {}
+  options: { repos?: string[]; docsOnly?: boolean; includeDocs?: boolean } = {}
 ): PlanSyncResult {
   const { status, probes, mappedByAlias } = collectWorkspaceStatus(workspaceRoot);
   const config = status.config;
@@ -502,14 +487,14 @@ export function planSync(
     selectedDocSummaries = status.docs.filter((d) => d.status !== 'unchanged');
   } else if (explicitRepos.length > 0) {
     selectedRepoSummaries = status.repos.filter((r) => explicitRepos.includes(r.alias));
-    if (options.docsOnly) {
-      selectedDocSummaries = status.docs.filter((d) => d.status !== 'unchanged');
-    } else {
+    if (options.docsOnly || options.includeDocs) {
       selectedDocSummaries = status.docs.filter(
         (d) =>
           d.status !== 'unchanged' &&
           (d.repos.length === 0 || d.repos.some((r) => explicitRepos.includes(r)))
       );
+    } else {
+      selectedDocSummaries = [];
     }
   } else {
     selectedRepoSummaries = status.repos.filter(
@@ -806,6 +791,13 @@ export function showSync(
   };
 }
 
+function matchesPathFilter(filePath: string, filter: string): boolean {
+  const normFile = filePath.replace(/^\/+/, '').replace(/\/+$/, '');
+  const normFilter = filter.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!normFilter) return true;
+  return normFile === normFilter || normFile.startsWith(`${normFilter}/`);
+}
+
 export function diffSync(
   workspaceRoot: string,
   runId: string,
@@ -817,6 +809,7 @@ export function diffSync(
     offset?: number;
     maxLines?: number;
     maxBytes?: number;
+    cursor?: string;
   }
 ) {
   const plan = readRunPlan(workspaceRoot, runId);
@@ -841,12 +834,20 @@ export function diffSync(
     );
   }
 
-  let filterPaths = options.paths ?? [];
-  if (options.component) {
-    const componentFiles = repoPlan.changedFiles
-      .filter((f) => f.components.includes(options.component!))
-      .map((f) => f.path);
-    filterPaths = [...filterPaths, ...componentFiles];
+  const hasPathFilter = Boolean(options.paths && options.paths.length > 0);
+  const hasComponentFilter = Boolean(options.component);
+  const hasFilter = hasPathFilter || hasComponentFilter;
+
+  let matchedChangedFiles = repoPlan.changedFiles;
+  if (hasComponentFilter) {
+    matchedChangedFiles = matchedChangedFiles.filter((f) => f.components.includes(options.component!));
+  }
+  if (hasPathFilter) {
+    matchedChangedFiles = matchedChangedFiles.filter((f) =>
+      options.paths!.some(
+        (p) => matchesPathFilter(f.path, p) || (f.previousPath ? matchesPathFilter(f.previousPath, p) : false)
+      )
+    );
   }
 
   if (!options.patch || repoPlan.mode === 'bootstrap') {
@@ -857,12 +858,9 @@ export function diffSync(
       fromSha: repoPlan.fromSha,
       toSha: repoPlan.toSha,
       commits: repoPlan.commits,
-      changedFiles:
-        filterPaths.length > 0
-          ? repoPlan.changedFiles.filter((f) => filterPaths.some((p) => f.path.startsWith(p)))
-          : repoPlan.changedFiles,
+      changedFiles: hasFilter ? matchedChangedFiles : repoPlan.changedFiles,
       unmappedFiles: repoPlan.unmappedFiles,
-      diffStat: repoPlan.diffStat
+      diffStat: hasFilter && matchedChangedFiles.length === 0 ? '' : repoPlan.diffStat
     };
   }
 
@@ -875,11 +873,41 @@ export function diffSync(
     );
   }
 
+  let patchPaths: string[] | undefined;
+  if (hasComponentFilter) {
+    const uniquePaths = new Set<string>();
+    for (const f of matchedChangedFiles) {
+      uniquePaths.add(f.path);
+      if (f.previousPath) uniquePaths.add(f.previousPath);
+    }
+    patchPaths = Array.from(uniquePaths);
+    if (patchPaths.length === 0) {
+      return {
+        runId,
+        alias: repoPlan.alias,
+        mode: repoPlan.mode,
+        fromSha: repoPlan.fromSha,
+        toSha: repoPlan.toSha,
+        totalLines: 0,
+        offset: Math.max(0, options.offset ?? 0),
+        returnedLines: 0,
+        returnedBytes: 0,
+        truncated: false,
+        nextOffset: null,
+        nextCursor: null,
+        patch: ''
+      };
+    }
+  } else if (hasPathFilter) {
+    patchPaths = options.paths;
+  }
+
   const patchResult = readDiffPatch(repoPath, repoPlan.fromSha, repoPlan.toSha, {
-    paths: filterPaths.length > 0 ? filterPaths : undefined,
+    paths: patchPaths,
     offset: options.offset,
     maxLines: options.maxLines,
-    maxBytes: options.maxBytes
+    maxBytes: options.maxBytes,
+    cursor: options.cursor
   });
 
   return {
@@ -901,6 +929,7 @@ export function readSync(
     startLine?: number;
     maxLines?: number;
     maxBytes?: number;
+    cursor?: string;
   }
 ) {
   const plan = readRunPlan(workspaceRoot, runId);
@@ -1009,7 +1038,8 @@ export function readSync(
     ...readFileAtSha(repoPath, repoPlan.toSha, options.path, {
       startLine: options.startLine,
       maxLines: options.maxLines,
-      maxBytes: options.maxBytes
+      maxBytes: options.maxBytes,
+      cursor: options.cursor
     })
   };
 }
@@ -1782,8 +1812,9 @@ export function finishSync(
 
       // Repair local state.json and model cache if interrupted after tracking replacement
       const statePath = getRunStatePath(workspaceRoot, runId);
+      let localStateObj: RunState | null = null;
       if (fs.existsSync(statePath)) {
-        const localStateObj = readRunState(workspaceRoot, runId);
+        localStateObj = readRunState(workspaceRoot, runId);
         if (localStateObj.status !== 'finished') {
           atomicWriteJson(statePath, {
             ...localStateObj,
@@ -1795,8 +1826,15 @@ export function finishSync(
       }
       const stagedFull = path.join(getRunDir(workspaceRoot, runId), 'staged-model.json');
       if (!fs.existsSync(paths.modelCache) && fs.existsSync(stagedFull)) {
-        fs.mkdirSync(paths.localDir, { recursive: true });
-        atomicWriteFile(paths.modelCache, fs.readFileSync(stagedFull, 'utf-8'));
+        const stagedText = fs.readFileSync(stagedFull, 'utf-8');
+        const repairedModelHash =
+          localStateObj?.hashes?.modelHash ?? computeModelDirHash(paths.modelDir);
+        const repairedExportHash = localStateObj?.hashes?.stagedExportHash ?? sha256String(stagedText);
+        writePublishedModelCache(workspaceRoot, stagedText, {
+          runId,
+          modelDirHash: repairedModelHash,
+          exportSha256: repairedExportHash
+        });
       }
 
       return {
@@ -1886,8 +1924,11 @@ export function finishSync(
     atomicWriteJson(publishedFull, brief);
 
     // 2. Update local model cache
-    fs.mkdirSync(paths.localDir, { recursive: true });
-    atomicWriteFile(paths.modelCache, stagedRawBuf.toString('utf-8'));
+    writePublishedModelCache(workspaceRoot, stagedRawBuf.toString('utf-8'), {
+      runId,
+      modelDirHash: curModelHash,
+      exportSha256: curStagedHash
+    });
 
     // 3. Atomically replace tracking.json LAST as the success marker
     const repoRanges: Record<string, { fromSha: string | null; toSha: string }> = {};

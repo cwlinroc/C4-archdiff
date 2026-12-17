@@ -5,30 +5,47 @@ import { EXIT_CODES, type PlannedCommit } from '../schemas/index.js';
 import { ArchdiffError } from './errors.js';
 
 const MAX_GIT_BUFFER = 20 * 1024 * 1024;
+const READ_ONLY_GIT_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_OPTIONAL_LOCKS: '0',
+  GIT_NO_LAZY_FETCH: '1'
+};
 
-export function runGit(repoPath: string, args: string[]): string {
-  return execFileSync('git', ['-C', repoPath, ...args], {
+export function runGitRaw(repoPath: string, args: string[]): string {
+  return execFileSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
     encoding: 'utf-8',
-    maxBuffer: MAX_GIT_BUFFER
-  }).trimEnd();
+    maxBuffer: MAX_GIT_BUFFER,
+    env: READ_ONLY_GIT_ENV
+  });
 }
 
-export function tryRunGit(repoPath: string, args: string[]): string | null {
+export function runGit(repoPath: string, args: string[]): string {
+  return runGitRaw(repoPath, args).trimEnd();
+}
+
+export function tryRunGitRaw(repoPath: string, args: string[]): string | null {
   try {
-    return execFileSync('git', ['-C', repoPath, ...args], {
+    return execFileSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
       encoding: 'utf-8',
       maxBuffer: MAX_GIT_BUFFER,
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trimEnd();
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: READ_ONLY_GIT_ENV
+    });
   } catch {
     return null;
   }
 }
 
+export function tryRunGit(repoPath: string, args: string[]): string | null {
+  const raw = tryRunGitRaw(repoPath, args);
+  return raw === null ? null : raw.trimEnd();
+}
+
 export function isAncestor(repoPath: string, ancestorSha: string, descendantSha: string): boolean {
   try {
-    execFileSync('git', ['-C', repoPath, 'merge-base', '--is-ancestor', ancestorSha, descendantSha], {
-      stdio: 'ignore'
+    execFileSync('git', ['--no-optional-locks', '-C', repoPath, 'merge-base', '--is-ancestor', ancestorSha, descendantSha], {
+      stdio: 'ignore',
+      env: READ_ONLY_GIT_ENV
     });
     return true;
   } catch {
@@ -60,7 +77,10 @@ export function verifyGitRoot(candidatePath: string): string {
 
 export function gitObjectExists(repoPath: string, spec: string): boolean {
   try {
-    execFileSync('git', ['-C', repoPath, 'cat-file', '-e', spec], { stdio: 'ignore' });
+    execFileSync('git', ['--no-optional-locks', '-C', repoPath, 'cat-file', '-e', spec], {
+      stdio: 'ignore',
+      env: READ_ONLY_GIT_ENV
+    });
     return true;
   } catch {
     return false;
@@ -102,7 +122,7 @@ export interface RepoProbeResult {
   localHeadBehindUpstream: number;
   dirtyFilesCount: number;
   commits: PlannedCommit[];
-  changedFiles: Array<{ status: string; path: string }>;
+  changedFiles: Array<{ status: string; path: string; previousPath?: string }>;
   diffStat: string;
   nextAction: string | null;
 }
@@ -163,8 +183,20 @@ export function probeRepo(
         0
       : 0;
 
-  const porcelain = tryRunGit(repoPath, ['status', '--porcelain']) ?? '';
-  const dirtyFilesCount = porcelain ? porcelain.split('\n').filter(Boolean).length : 0;
+  const porcelainRaw = tryRunGitRaw(repoPath, ['status', '--porcelain', '-z']) ?? '';
+  let dirtyFilesCount = 0;
+  if (porcelainRaw) {
+    const tokens = porcelainRaw.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry) continue;
+      dirtyFilesCount++;
+      const statusXY = entry.slice(0, 2);
+      if (statusXY.includes('R') || statusXY.includes('C')) {
+        i++;
+      }
+    }
+  }
 
   // Strictly resolve configuredRef (default 'HEAD'), never auto-selecting upstream.
   const targetRef = configuredRef || 'HEAD';
@@ -299,19 +331,30 @@ export function probeRepo(
         })
     : [];
 
-  const diffStat = runGit(repoPath, ['diff', '--stat', range]);
-  const nameStatusRaw = runGit(repoPath, ['diff', '--name-status', range]);
-  const changedFiles = nameStatusRaw
-    ? nameStatusRaw
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => {
-          const parts = line.split('\t');
-          const status = parts[0] ?? 'M';
-          const filePath = parts[parts.length - 1] ?? '';
-          return { status, path: filePath };
-        })
-    : [];
+  const diffStat = runGit(repoPath, ['-c', 'core.quotePath=false', 'diff', '--stat', range]);
+  const nameStatusRaw = runGitRaw(repoPath, ['diff', '--name-status', '-z', range]);
+  const changedFiles: Array<{ status: string; path: string; previousPath?: string }> = [];
+  if (nameStatusRaw) {
+    const tokens = nameStatusRaw.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const status = tokens[i];
+      if (!status) continue;
+      if (status.startsWith('R') || status.startsWith('C')) {
+        const previousPath = tokens[i + 1] ?? '';
+        const filePath = tokens[i + 2] ?? '';
+        i += 2;
+        if (filePath) {
+          changedFiles.push({ status, path: filePath, ...(previousPath ? { previousPath } : {}) });
+        }
+      } else {
+        const filePath = tokens[i + 1] ?? '';
+        i += 1;
+        if (filePath) {
+          changedFiles.push({ status, path: filePath });
+        }
+      }
+    }
+  }
 
   return {
     state: 'forward-diff',
@@ -335,14 +378,14 @@ export function listTreeAtSha(
   sha: string,
   subPath?: string
 ): Array<{ mode: string; type: string; sha: string; path: string }> {
-  const args = ['ls-tree', '-r', sha];
+  const args = ['ls-tree', '-r', '-z', sha];
   if (subPath) {
     args.push('--', subPath);
   }
-  const raw = tryRunGit(repoPath, args);
+  const raw = tryRunGitRaw(repoPath, args);
   if (!raw) return [];
   return raw
-    .split('\n')
+    .split('\0')
     .filter(Boolean)
     .map((line) => {
       const tabIdx = line.indexOf('\t');
@@ -357,28 +400,154 @@ export function listTreeAtSha(
     });
 }
 
+function splitLinesPreservingNewlines(raw: string): string[] {
+  if (!raw) return [];
+  return raw.match(/[^\n]*\n|[^\n]+/g) ?? [];
+}
+
+function utf8SafePrefixLength(buf: Buffer, maxBytes: number): number {
+  if (buf.length <= maxBytes) return buf.length;
+  let len = Math.max(0, maxBytes);
+  while (len > 0 && (buf[len]! & 0xc0) === 0x80) {
+    len--;
+  }
+  if (len === 0 && buf.length > 0) {
+    // maxBytes was smaller than the first multi-byte UTF-8 character; emit 1 full code point
+    len = 1;
+    while (len < buf.length && (buf[len]! & 0xc0) === 0x80) {
+      len++;
+    }
+  }
+  return len;
+}
+
+function paginateText(
+  raw: string,
+  opts: { startLineIdx: number; maxLines: number; maxBytes: number; cursor?: string }
+): {
+  text: string;
+  totalLines: number;
+  startLineIdx: number;
+  endLineIdx: number;
+  returnedLines: number;
+  returnedBytes: number;
+  truncated: boolean;
+  nextLineIdx: number | null;
+  nextCursor: string | null;
+} {
+  const lines = splitLinesPreservingNewlines(raw);
+  let lineIdx = Math.max(0, opts.startLineIdx);
+  let byteInLine = 0;
+
+  if (opts.cursor !== undefined) {
+    if (!/^\d+:\d+$/.test(opts.cursor)) {
+      throw new ArchdiffError(
+        'INVALID_CURSOR',
+        `Invalid pagination cursor "${opts.cursor}".`,
+        EXIT_CODES.INVALID_INPUT,
+        'Pass the exact nextCursor string returned by a previous page.'
+      );
+    }
+    const [lineStr, byteStr] = opts.cursor.split(':');
+    lineIdx = Number.parseInt(lineStr!, 10);
+    byteInLine = Number.parseInt(byteStr!, 10);
+    if (lineIdx < lines.length) {
+      const targetBuf = Buffer.from(lines[lineIdx]!, 'utf-8');
+      if (byteInLine > targetBuf.length || (byteInLine < targetBuf.length && (targetBuf[byteInLine]! & 0xc0) === 0x80)) {
+        throw new ArchdiffError(
+          'INVALID_CURSOR',
+          `Invalid byte offset in pagination cursor "${opts.cursor}".`,
+          EXIT_CODES.INVALID_INPUT,
+          'Pass the exact nextCursor string returned by a previous page.'
+        );
+      }
+      if (byteInLine === targetBuf.length) {
+        lineIdx += 1;
+        byteInLine = 0;
+      }
+    } else if (byteInLine > 0) {
+      throw new ArchdiffError(
+        'INVALID_CURSOR',
+        `Pagination cursor "${opts.cursor}" is out of range.`,
+        EXIT_CODES.INVALID_INPUT
+      );
+    }
+  }
+
+  const startLineIdx = lineIdx;
+  const chunks: Buffer[] = [];
+  let bytesUsed = 0;
+  let linesDelivered = 0;
+  let endLineIdx = startLineIdx;
+
+  while (lineIdx < lines.length && linesDelivered < opts.maxLines) {
+    const lineBuf = Buffer.from(lines[lineIdx]!, 'utf-8');
+    const rem = byteInLine > 0 ? lineBuf.subarray(byteInLine) : lineBuf;
+
+    if (bytesUsed + rem.length <= opts.maxBytes) {
+      chunks.push(rem);
+      bytesUsed += rem.length;
+      linesDelivered += 1;
+      endLineIdx = lineIdx;
+      lineIdx += 1;
+      byteInLine = 0;
+    } else if (chunks.length > 0) {
+      break;
+    } else {
+      const takeLen = utf8SafePrefixLength(rem, opts.maxBytes);
+      chunks.push(rem.subarray(0, takeLen));
+      bytesUsed += takeLen;
+      linesDelivered = 1;
+      endLineIdx = lineIdx;
+      byteInLine += takeLen;
+      if (byteInLine >= lineBuf.length) {
+        lineIdx += 1;
+        byteInLine = 0;
+      }
+      break;
+    }
+  }
+
+  const truncated = lineIdx < lines.length;
+  const nextCursor = truncated ? `${lineIdx}:${byteInLine}` : null;
+  const nextLineIdx = truncated && byteInLine === 0 ? lineIdx : null;
+
+  return {
+    text: Buffer.concat(chunks).toString('utf-8'),
+    totalLines: lines.length,
+    startLineIdx,
+    endLineIdx,
+    returnedLines: linesDelivered,
+    returnedBytes: bytesUsed,
+    truncated,
+    nextLineIdx,
+    nextCursor
+  };
+}
+
 export function readFileAtSha(
   repoPath: string,
   sha: string,
   filePath: string,
-  options: { startLine?: number; maxLines?: number; maxBytes?: number } = {}
+  options: { startLine?: number; maxLines?: number; maxBytes?: number; cursor?: string } = {}
 ): {
   path: string;
   sha: string;
   totalLines: number;
   startLine: number;
   endLine: number;
+  returnedLines: number;
+  returnedBytes: number;
   truncated: boolean;
+  nextStartLine: number | null;
+  nextCursor: string | null;
   content: string;
 } {
   const normalized = filePath.replace(/^\/+/, '');
   const spec = `${sha}:${normalized}`;
   let raw: string;
   try {
-    raw = execFileSync('git', ['-C', repoPath, 'show', spec], {
-      encoding: 'utf-8',
-      maxBuffer: MAX_GIT_BUFFER
-    });
+    raw = runGitRaw(repoPath, ['show', spec]);
   } catch {
     throw new ArchdiffError(
       'GIT_FILE_NOT_FOUND',
@@ -388,28 +557,28 @@ export function readFileAtSha(
     );
   }
 
-  const lines = raw.split('\n');
   const startLine = Math.max(1, options.startLine ?? 1);
   const maxLines = Math.max(1, options.maxLines ?? 200);
-  const maxBytes = Math.max(256, options.maxBytes ?? 32_768);
-
-  const slice = lines.slice(startLine - 1, startLine - 1 + maxLines);
-  let text = slice.join('\n');
-  let truncated = startLine - 1 + slice.length < lines.length;
-
-  if (Buffer.byteLength(text, 'utf-8') > maxBytes) {
-    text = Buffer.from(text, 'utf-8').subarray(0, maxBytes).toString('utf-8');
-    truncated = true;
-  }
+  const maxBytes = Math.max(1, options.maxBytes ?? 32_768);
+  const page = paginateText(raw, {
+    startLineIdx: startLine - 1,
+    maxLines,
+    maxBytes,
+    cursor: options.cursor
+  });
 
   return {
     path: normalized,
     sha,
-    totalLines: lines.length,
-    startLine,
-    endLine: startLine + slice.length - 1,
-    truncated,
-    content: text
+    totalLines: page.totalLines,
+    startLine: page.startLineIdx + 1,
+    endLine: page.returnedLines > 0 ? page.endLineIdx + 1 : page.startLineIdx,
+    returnedLines: page.returnedLines,
+    returnedBytes: page.returnedBytes,
+    truncated: page.truncated,
+    nextStartLine: page.nextLineIdx !== null ? page.nextLineIdx + 1 : null,
+    nextCursor: page.nextCursor,
+    content: page.text
   };
 }
 
@@ -417,42 +586,44 @@ export function readDiffPatch(
   repoPath: string,
   fromSha: string,
   toSha: string,
-  options: { paths?: string[]; offset?: number; maxLines?: number; maxBytes?: number } = {}
+  options: { paths?: string[]; offset?: number; maxLines?: number; maxBytes?: number; cursor?: string } = {}
 ): {
   fromSha: string;
   toSha: string;
   totalLines: number;
   offset: number;
   returnedLines: number;
+  returnedBytes: number;
   truncated: boolean;
+  nextOffset: number | null;
+  nextCursor: string | null;
   patch: string;
 } {
   const args = ['diff', '--unified=3', `${fromSha}..${toSha}`];
   if (options.paths && options.paths.length > 0) {
     args.push('--', ...options.paths);
   }
-  const raw = runGit(repoPath, args);
-  const lines = raw ? raw.split('\n') : [];
+  const raw = runGitRaw(repoPath, args);
   const offset = Math.max(0, options.offset ?? 0);
   const maxLines = Math.max(1, options.maxLines ?? 300);
-  const maxBytes = Math.max(256, options.maxBytes ?? 48_000);
-
-  const slice = lines.slice(offset, offset + maxLines);
-  let patch = slice.join('\n');
-  let truncated = offset + slice.length < lines.length;
-
-  if (Buffer.byteLength(patch, 'utf-8') > maxBytes) {
-    patch = Buffer.from(patch, 'utf-8').subarray(0, maxBytes).toString('utf-8');
-    truncated = true;
-  }
+  const maxBytes = Math.max(1, options.maxBytes ?? 48_000);
+  const page = paginateText(raw, {
+    startLineIdx: offset,
+    maxLines,
+    maxBytes,
+    cursor: options.cursor
+  });
 
   return {
     fromSha,
     toSha,
-    totalLines: lines.length,
-    offset,
-    returnedLines: slice.length,
-    truncated,
-    patch
+    totalLines: page.totalLines,
+    offset: page.startLineIdx,
+    returnedLines: page.returnedLines,
+    returnedBytes: page.returnedBytes,
+    truncated: page.truncated,
+    nextOffset: page.nextLineIdx,
+    nextCursor: page.nextCursor,
+    patch: page.text
   };
 }

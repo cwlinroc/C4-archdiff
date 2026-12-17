@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ExplorerWorkspaceResponse } from '../../src/schemas/index';
-import './App.css';
+import './layout.css';
 import { BriefSourcesPanel } from './components/BriefSourcesPanel';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { InspectorSidebar } from './components/InspectorSidebar';
@@ -27,10 +27,17 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ id: string; seq: number } | null>(null);
 
-  const refreshData = useCallback(async () => {
-    const [ws, model] = await Promise.all([fetchWorkspace(), fetchModel()]);
+  const lastModelRevisionRef = useRef<string | null>(null);
+
+  const refreshData = useCallback(async (forceModel = false) => {
+    const ws = await fetchWorkspace();
     setWorkspace(ws);
-    setRawModel(model);
+    const nextRevision = ws.modelRevision ?? null;
+    if (forceModel || lastModelRevisionRef.current === null || nextRevision !== lastModelRevisionRef.current) {
+      const model = await fetchModel();
+      setRawModel(model);
+      lastModelRevisionRef.current = nextRevision;
+    }
   }, []);
 
   useEffect(() => {
@@ -52,9 +59,16 @@ export default function App() {
     };
   }, [refreshData]);
 
-  const { views, diffItems, latestChangedSet } = useMemo(() => {
+  const { views, diffItems, latestChangedSet, latestAddedSet, latestModifiedSet, hasLatestReport } = useMemo(() => {
     if (!rawModel) {
-      return { views: [], diffItems: [], latestChangedSet: new Set<string>() };
+      return {
+        views: [],
+        diffItems: [],
+        latestChangedSet: new Set<string>(),
+        latestAddedSet: new Set<string>(),
+        latestModifiedSet: new Set<string>(),
+        hasLatestReport: false
+      };
     }
     return parseLikeC4Model(rawModel, workspace?.latestReport ?? null);
   }, [rawModel, workspace?.latestReport]);
@@ -123,7 +137,7 @@ export default function App() {
 
   async function handlePlanSync() {
     const res = await triggerPlanSync();
-    await refreshData();
+    await refreshData(true);
     return { noOp: res.noOp, reason: res.reason };
   }
 
@@ -149,10 +163,29 @@ export default function App() {
 
       {workspace.modelStale && (
         <div className="stale-banner">
-          <span>{m.app.staleModelBanner}</span>
+          <span>
+            {workspace.modelDiagnostics[0]?.code === 'MODEL_UNPUBLISHED_CHANGES'
+              ? m.app.unpublishedModelBanner
+              : m.app.staleModelBanner}
+          </span>
           {workspace.modelDiagnostics[0] && (
             <code>{workspace.modelDiagnostics[0].message.slice(0, 140)}</code>
           )}
+        </div>
+      )}
+
+      {workspace.status.activeRun && workspace.status.activeRun.state.diagnostics.length > 0 && (
+        <div className="active-run-banner">
+          <span>
+            {m.app.activeRunDiagnosticsBanner(
+              workspace.status.activeRun.plan.runId,
+              workspace.status.activeRun.state.diagnostics.length
+            )}
+          </span>
+          <code>
+            {workspace.status.activeRun.state.diagnostics[0]!.code}:{' '}
+            {workspace.status.activeRun.state.diagnostics[0]!.message.slice(0, 140)}
+          </code>
         </div>
       )}
 
@@ -174,6 +207,9 @@ export default function App() {
             focusRequest={focusRequest}
             highlightChangesOnly={highlightChangesOnly}
             latestChangedSet={latestChangedSet}
+            latestAddedSet={latestAddedSet}
+            latestModifiedSet={latestModifiedSet}
+            hasLatestReport={hasLatestReport}
             resolvedReasons={resolvedReasons}
             onSelectItem={handleSelectDiagramItem}
             onNavigateView={(id) => setActiveViewId(id)}

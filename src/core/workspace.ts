@@ -27,6 +27,29 @@ export function sha256File(filePath: string): string {
   return sha256String(fs.readFileSync(filePath));
 }
 
+function collectFilesRecursive(dir: string, baseDir: string, acc: string[]): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectFilesRecursive(full, baseDir, acc);
+    } else if (entry.isFile()) {
+      acc.push(path.relative(baseDir, full).split(path.sep).join('/'));
+    }
+  }
+}
+
+export function computeModelDirHash(modelDir: string): string {
+  if (!fs.existsSync(modelDir)) return '';
+  const files: string[] = [];
+  collectFilesRecursive(modelDir, modelDir, files);
+  files.sort();
+  const parts = files.map((rel) => {
+    const buf = fs.readFileSync(path.join(modelDir, rel));
+    return `${rel}:${buf.length}:${sha256String(buf)}`;
+  });
+  return sha256String(parts.join('\n'));
+}
+
 export function atomicWriteFile(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
@@ -87,6 +110,8 @@ export function workspacePaths(root: string) {
     localState: path.join(localDir, 'local.json'),
     runsDir: path.join(localDir, 'runs'),
     modelCache: path.join(localDir, 'model-cache.json'),
+    modelCacheMeta: path.join(localDir, 'model-cache.meta.json'),
+    previewModelCache: path.join(localDir, 'preview-model-cache.json'),
     finishLock: path.join(localDir, 'finish.lock')
   };
 }
