@@ -16,6 +16,20 @@ c4ad sync plan
 c4ad ui
 ```
 
+## Workspace Layout
+
+`c4ad init` creates these directories for the sync workflow:
+
+| Directory | Purpose |
+| --- | --- |
+| `model/` | LikeC4 source files. Sync hashes every file in this directory, including files in subdirectories. |
+| `docs/context/` | Default directory for design notes that sync can use as input. |
+| `reports/` | Published change briefs written by `c4ad sync finish`. |
+| `.archdiff/` | Git-ignored local state, including linked checkout paths, model caches, and per-run plans, snapshots, and drafts. |
+| `.agents/skills/archdiff-sync/` | Instructions for agents carrying out a sync. |
+
+You can add your own directories without registering them. For design notes, `c4ad` scans only the directory set by `docs.dir` in `archdiff.config.json` and all its subdirectories. With the default `docs.dir` of `docs/context`, `docs/blocker/notes.md` and `docs/reference/notes.md` are outside that scan and can be committed normally. These directory names have no special meaning: `docs/context/blocker/notes.md` would be scanned, and setting `docs.dir` to `docs` would include both `docs/blocker/` and `docs/reference/`.
+
 ## Core Commands
 
 - `c4ad init [dir] [--name <name>] [--dry-run]`
