@@ -519,11 +519,15 @@ export function lintModelAndBrief(
           } else if (verifyEvidence) {
             const diag = verifyEvidence({ kind: 'commit', repo: alias, sha });
             if (diag) {
-              diagnostics.push({
-                ...diag,
-                target: item.id,
-                message: `Model item "${item.id}": ${diag.message}`
-              });
+              if (diag.code === 'MISSING_REPO_CHECKOUT' || diag.code === 'REPO_CHECKOUT_INACCESSIBLE') {
+                diagnostics.push(diag);
+              } else {
+                diagnostics.push({
+                  ...diag,
+                  target: item.id,
+                  message: `Model item "${item.id}": ${diag.message}`
+                });
+              }
             }
           }
         }

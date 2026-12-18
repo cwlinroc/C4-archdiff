@@ -75,7 +75,7 @@ Generate a pre-populated starter skeleton if needed:
 ```sh
 c4ad sync template <runId> --write
 ```
-Then edit `draftReportPath` to match `ChangeBriefSchema` exactly:
+The generated skeleton pre-populates `inputOutcomes[*].status` with `"updated"` as a starting placeholder—review every entry before running `c4ad sync check <runId>`. Then edit `draftReportPath` to match `ChangeBriefSchema` exactly:
 
 - Top-level fields:
   - `schemaVersion`: `1` (literal)
@@ -87,7 +87,7 @@ Then edit `draftReportPath` to match `ChangeBriefSchema` exactly:
   - `inputOutcomes`: non-empty array with **exact 1-to-1 coverage** for every selected repo alias and every selected doc:
     - `inputType`: `"repo" | "doc"`
     - `id`: repo `alias` or doc relative `path` (not `alias`)
-    - `status`: `"updated" | "no-architecture-impact" | "blocked"` (any `"blocked"` entry fails `sync check`)
+    - `status`: `"updated" | "no-architecture-impact" | "blocked"` (any `"blocked"` entry fails `sync check`). If an input has no architectural impact, mark `"no-architecture-impact"` and state why with evidence. If access or review was incomplete, mark `"blocked"` and list the blocker in `blockers` (do not falsely report `"no-architecture-impact"` or `"updated"`).
     - `reason`: non-empty string
     - `evidence`: non-empty array of `EvidenceRef` when `status` is `"updated"` or `"no-architecture-impact"`, with at least one entry referencing that repo/doc
   - `findings`: array of findings (separate independent changes when no evidence connects them):
@@ -107,7 +107,7 @@ Then edit `draftReportPath` to match `ChangeBriefSchema` exactly:
     - `{ "kind": "doc", "path": "<rel-path>", "sha256": "<hex>", "note": "..." }`
   - `changedModelIds`: `{ "added": [...], "modified": [...], "removed": [...] }` matching the model changes made in this run
   - `suggestedMappings`: optional array of `{ "alias": "<alias>", "pattern": "<glob>", "components": ["<id>"], "reason": "..." }`
-  - `coverage`: `{ "reviewedPaths": [...], "limits": [...] }`
+  - `coverage`: `{ "reviewedPaths": [...], "limits": [...] }` — for any run with a `bootstrap` repo (including mixed runs), `coverage.limits` **must** contain at least one non-empty entry documenting uninspected areas or depth limits (otherwise `sync check` fails with `MISSING_COVERAGE_LIMITS`).
   - `unknowns`: `[...]`
   - `blockers`: `[]` (must be empty to pass `sync check` & `sync finish`)
 

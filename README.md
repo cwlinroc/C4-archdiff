@@ -30,6 +30,10 @@ c4ad ui
 
 You can add your own directories without registering them. For design notes, `c4ad` scans only the directory set by `docs.dir` in `archdiff.config.json` and all its subdirectories. With the default `docs.dir` of `docs/context`, `docs/blocker/notes.md` and `docs/reference/notes.md` are outside that scan and can be committed normally. These directory names have no special meaning: `docs/context/blocker/notes.md` would be scanned, and setting `docs.dir` to `docs` would include both `docs/blocker/` and `docs/reference/`.
 
+### Updating Existing Workspaces
+
+`c4ad init` copies `AGENTS.md` and `.agents/skills/archdiff-sync/SKILL.md` once when creating a workspace and refuses to overwrite existing files. To bring updated skill or workspace rules into an existing workspace while preserving local edits, scaffold into a temporary directory with `c4ad init /tmp/c4ad-ref` and diff/merge `AGENTS.md` and `.agents/skills/archdiff-sync/SKILL.md` (or compare against `templates/minimal/AGENTS.md` and `skills/archdiff-sync/SKILL.md` in the installed package).
+
 ## Core Commands
 
 - `c4ad init [dir] [--name <name>] [--dry-run]`

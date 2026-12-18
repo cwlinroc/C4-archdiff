@@ -23,11 +23,13 @@ import {
 import { scanDocs, snapshotDocToRun } from './docs.js';
 import { ArchdiffError } from './errors.js';
 import {
+  checkGitObject,
+  checkIsAncestor,
   checkLocalRepoCheckout,
-  disambiguateCommitPrefix,
-  gitObjectExists,
+  disambiguateCommitPrefixDetailed,
   isAncestor,
-  listTreeAtSha,
+  listTreePageAtSha,
+  normalizeGitSubPath,
   probeRepo,
   readDiffPatch,
   readFileAtSha,
@@ -52,7 +54,19 @@ import {
   writeTracking
 } from './workspace.js';
 
+function assertValidRunId(runId: string): void {
+  if (!/^R\d+$/.test(runId)) {
+    throw new ArchdiffError(
+      'INVALID_RUN_ID',
+      `Invalid run ID "${runId}". Expected format "R<number>" (e.g. "R1").`,
+      EXIT_CODES.INVALID_INPUT,
+      'Pass a valid run ID such as "R1".'
+    );
+  }
+}
+
 function getRunDir(workspaceRoot: string, runId: string): string {
+  assertValidRunId(runId);
   return path.join(workspacePaths(workspaceRoot).runsDir, runId);
 }
 
@@ -834,10 +848,25 @@ function describeUnavailableCheckout(
   };
 }
 
+function makeInaccessibleCheckDiagnostic(alias: string, errno?: string): CheckDiagnostic {
+  return {
+    severity: 'error',
+    code: 'REPO_CHECKOUT_INACCESSIBLE',
+    target: alias,
+    message: `Local checkout for "${alias}" is not accessible (${errno ?? 'EACCES'}). This may be caused by filesystem permissions or a workspace-scoped sandbox.`,
+    nextAction: 'Check filesystem permissions or re-run outside the sandbox with access to the linked checkout.'
+  };
+}
+
 function matchesPathFilter(filePath: string, filter: string): boolean {
   const normFile = filePath.replace(/^\/+/, '').replace(/\/+$/, '');
-  const normFilter = filter.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
-  if (!normFilter || normFilter === '.') return true;
+  let normFilter: string | undefined;
+  try {
+    normFilter = normalizeGitSubPath(filter);
+  } catch {
+    normFilter = filter.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
+  }
+  if (!normFilter) return true;
   return normFile === normFilter || normFile.startsWith(`${normFilter}/`);
 }
 
@@ -917,7 +946,17 @@ export function diffSync(
     };
   }
 
-  if (!repoPlan.fromSha || !gitObjectExists(repoPath, `${repoPlan.fromSha}^{commit}`) || !gitObjectExists(repoPath, `${repoPlan.toSha}^{commit}`)) {
+  const fromCheck = repoPlan.fromSha ? checkGitObject(repoPath, `${repoPlan.fromSha}^{commit}`) : null;
+  const toCheck = checkGitObject(repoPath, `${repoPlan.toSha}^{commit}`);
+  if (fromCheck?.status === 'inaccessible' || toCheck.status === 'inaccessible') {
+    throw new ArchdiffError(
+      'REPO_PATH_INACCESSIBLE',
+      `Local checkout for "${repoPlan.alias}" is not accessible (${fromCheck?.errno ?? toCheck.errno ?? 'EACCES'}). This may be caused by filesystem permissions or a workspace-scoped sandbox.`,
+      EXIT_CODES.BLOCKED_OR_STALE,
+      'Check filesystem permissions or re-run outside the sandbox with access to the linked checkout.'
+    );
+  }
+  if (!repoPlan.fromSha || fromCheck?.status !== 'exists' || toCheck.status !== 'exists') {
     throw new ArchdiffError(
       'PINNED_OBJECTS_UNAVAILABLE',
       `Pinned commits for "${repoPlan.alias}" are no longer available in ${repoPath}.`,
@@ -1038,7 +1077,16 @@ export function readSync(
     );
   }
 
-  if (!gitObjectExists(repoPath, `${repoPlan.toSha}^{commit}`)) {
+  const toObjCheck = checkGitObject(repoPath, `${repoPlan.toSha}^{commit}`);
+  if (toObjCheck.status === 'inaccessible') {
+    throw new ArchdiffError(
+      'REPO_PATH_INACCESSIBLE',
+      `Local checkout for "${repoPlan.alias}" is not accessible (${toObjCheck.errno ?? 'EACCES'}). This may be caused by filesystem permissions or a workspace-scoped sandbox.`,
+      EXIT_CODES.BLOCKED_OR_STALE,
+      'Check filesystem permissions or re-run outside the sandbox with access to the linked checkout.'
+    );
+  }
+  if (toObjCheck.status !== 'exists') {
     throw new ArchdiffError(
       'PINNED_OBJECT_MISSING',
       `Pinned commit ${repoPlan.toSha.slice(0, 9)} is missing in ${repoPath}.`,
@@ -1047,15 +1095,20 @@ export function readSync(
   }
 
   if (options.tree || options.dirsOnly || options.depth !== undefined || !options.path) {
-    const entries = listTreeAtSha(repoPath, repoPlan.toSha, options.path, {
-      depth: options.depth,
-      dirsOnly: options.dirsOnly
-    });
     const start = options.cursor === undefined ? 0 : Number(/^(\d+):0$/.exec(options.cursor)?.[1]);
-    if (options.cursor !== undefined && (!Number.isSafeInteger(start) || start >= entries.length)) {
+    if (options.cursor !== undefined && !Number.isSafeInteger(start)) {
       throw new ArchdiffError('INVALID_CURSOR', 'Invalid tree pagination cursor.', EXIT_CODES.INVALID_INPUT);
     }
     const pageSize = Math.min(5000, Math.max(1, options.maxLines ?? 500));
+    const { totalEntries, entries } = listTreePageAtSha(repoPath, repoPlan.toSha, options.path, {
+      depth: options.depth,
+      dirsOnly: options.dirsOnly,
+      start,
+      pageSize
+    });
+    if (options.cursor !== undefined && start >= totalEntries) {
+      throw new ArchdiffError('INVALID_CURSOR', 'Invalid tree pagination cursor.', EXIT_CODES.INVALID_INPUT);
+    }
     const end = start + pageSize;
     return {
       runId,
@@ -1064,10 +1117,10 @@ export function readSync(
       subPath: options.path ?? '',
       ...(options.depth !== undefined ? { depth: options.depth } : {}),
       ...(options.dirsOnly ? { dirsOnly: true } : {}),
-      totalEntries: entries.length,
-      entries: entries.slice(start, end),
-      truncated: entries.length > end,
-      nextCursor: entries.length > end ? `${end}:0` : null
+      totalEntries,
+      entries,
+      truncated: totalEntries > end,
+      nextCursor: totalEntries > end ? `${end}:0` : null
     };
   }
 
@@ -1181,7 +1234,12 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
     }
 
     const toIsFullHex = /^[0-9a-f]{40,64}$/i.test(repo.toSha);
-    if (!toIsFullHex || !gitObjectExists(localPath, `${repo.toSha}^{commit}`)) {
+    const toCheck = toIsFullHex ? checkGitObject(localPath, `${repo.toSha}^{commit}`) : null;
+    if (toCheck?.status === 'inaccessible') {
+      diagnostics.push(makeInaccessibleCheckDiagnostic(repo.alias, toCheck.errno));
+      continue;
+    }
+    if (!toIsFullHex || toCheck?.status !== 'exists') {
       diagnostics.push({
         severity: 'error',
         code: 'PINNED_COMMIT_MISSING',
@@ -1192,15 +1250,22 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
       continue;
     }
 
-    if (repo.fromSha && !gitObjectExists(localPath, `${repo.fromSha}^{commit}`)) {
-      diagnostics.push({
-        severity: 'error',
-        code: 'PINNED_BASE_MISSING',
-        target: repo.alias,
-        message: `Pinned base commit ${repo.fromSha.slice(0, 9)} is no longer available in ${repo.alias}.`,
-        nextAction: 'Restore history or re-plan with "c4ad sync plan".'
-      });
-      continue;
+    if (repo.fromSha) {
+      const fromCheck = checkGitObject(localPath, `${repo.fromSha}^{commit}`);
+      if (fromCheck.status === 'inaccessible') {
+        diagnostics.push(makeInaccessibleCheckDiagnostic(repo.alias, fromCheck.errno));
+        continue;
+      }
+      if (fromCheck.status !== 'exists') {
+        diagnostics.push({
+          severity: 'error',
+          code: 'PINNED_BASE_MISSING',
+          target: repo.alias,
+          message: `Pinned base commit ${repo.fromSha.slice(0, 9)} is no longer available in ${repo.alias}.`,
+          nextAction: 'Restore history or re-plan with "c4ad sync plan".'
+        });
+        continue;
+      }
     }
 
     const trackedSha = tracking.repos[repo.alias]?.lastSyncedSha ?? null;
@@ -1215,11 +1280,17 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
         });
       }
     } else {
-      if (
+      const ancStatus =
+        repo.fromSha && repo.fromSha === trackedSha && repo.fromSha !== repo.toSha
+          ? checkIsAncestor(localPath, repo.fromSha, repo.toSha)
+          : null;
+      if (ancStatus === 'inaccessible') {
+        diagnostics.push(makeInaccessibleCheckDiagnostic(repo.alias));
+      } else if (
         !repo.fromSha ||
         repo.fromSha !== trackedSha ||
         repo.fromSha === repo.toSha ||
-        !isAncestor(localPath, repo.fromSha, repo.toSha)
+        ancStatus !== 'yes'
       ) {
         diagnostics.push({
           severity: 'error',
@@ -1280,7 +1351,11 @@ function resolveCommitAgainstAllowed(
 
   const resolvedSha = rangeMatches[0]!;
   if (rawSha.length < resolvedSha.length) {
-    const dbMatches = disambiguateCommitPrefix(localPath, rawSha);
+    const dbRes = disambiguateCommitPrefixDetailed(localPath, rawSha);
+    if (!dbRes.ok) {
+      return { diagnostic: makeInaccessibleCheckDiagnostic(repoAlias, dbRes.errno) };
+    }
+    const dbMatches = dbRes.matches;
     if (dbMatches.length > 1 || (dbMatches.length === 1 && dbMatches[0]!.toLowerCase() !== resolvedSha.toLowerCase())) {
       return {
         diagnostic: {
@@ -1294,7 +1369,11 @@ function resolveCommitAgainstAllowed(
     }
   }
 
-  if (!gitObjectExists(localPath, `${resolvedSha}^{commit}`)) {
+  const commitObjCheck = checkGitObject(localPath, `${resolvedSha}^{commit}`);
+  if (commitObjCheck.status === 'inaccessible') {
+    return { diagnostic: makeInaccessibleCheckDiagnostic(repoAlias, commitObjCheck.errno) };
+  }
+  if (commitObjCheck.status !== 'exists') {
     return {
       diagnostic: {
         severity: 'error',
@@ -1391,7 +1470,11 @@ function resolveAndVerifyEvidenceRef(
     const res = resolveCommitAgainstAllowed(localPath, repo.alias, ref.sha, allowedShas);
     if (res.diagnostic || !res.resolvedSha) return { diagnostic: res.diagnostic };
 
-    if (!gitObjectExists(localPath, `${res.resolvedSha}:${ref.path}`)) {
+    const fileCheck = checkGitObject(localPath, `${res.resolvedSha}:${ref.path}`);
+    if (fileCheck.status === 'inaccessible') {
+      return { diagnostic: makeInaccessibleCheckDiagnostic(repo.alias, fileCheck.errno) };
+    }
+    if (fileCheck.status !== 'exists') {
       return {
         diagnostic: {
           severity: 'error',
@@ -1500,6 +1583,42 @@ const CHECKOUT_DIAGNOSTIC_CODES = new Set([
   'REPO_CHECKOUT_INACCESSIBLE'
 ]);
 
+function resolveCanonicalDraftWriteTarget(workspaceRoot: string, runId: string): string {
+  const realWorkspaceRoot = fs.realpathSync(workspaceRoot);
+  const paths = workspacePaths(workspaceRoot);
+  const expectedRunDir = path.join(realWorkspaceRoot, '.archdiff', 'runs', runId);
+
+  for (const dirPath of [paths.localDir, paths.runsDir, getRunDir(workspaceRoot, runId)]) {
+    if (!fs.existsSync(dirPath)) {
+      throw new ArchdiffError(
+        'INVALID_DRAFT_REPORT_PATH',
+        `Run directory for "${runId}" is missing.`,
+        EXIT_CODES.INVALID_INPUT,
+        'Re-plan the run with "c4ad sync plan".'
+      );
+    }
+    const stat = fs.lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new ArchdiffError(
+        'INVALID_DRAFT_REPORT_PATH',
+        `Refusing to write through non-directory or symlinked path: ${dirPath}`,
+        EXIT_CODES.INVALID_INPUT
+      );
+    }
+  }
+
+  const realRunDir = fs.realpathSync(getRunDir(workspaceRoot, runId));
+  if (realRunDir !== expectedRunDir) {
+    throw new ArchdiffError(
+      'INVALID_DRAFT_REPORT_PATH',
+      `Run directory for "${runId}" escapes the workspace.`,
+      EXIT_CODES.INVALID_INPUT
+    );
+  }
+
+  return path.join(realRunDir, 'draft-report.json');
+}
+
 export function buildDraftReportTemplate(
   workspaceRoot: string,
   runId: string,
@@ -1510,7 +1629,26 @@ export function buildDraftReportTemplate(
   written: boolean;
   template: ChangeBrief;
 } {
+  assertValidRunId(runId);
   const plan = readRunPlan(workspaceRoot, runId);
+  if (plan.runId !== runId) {
+    throw new ArchdiffError(
+      'INVALID_RUN_PLAN',
+      `Run plan runId "${plan.runId}" does not match requested run "${runId}".`,
+      EXIT_CODES.BLOCKED_OR_STALE,
+      'Re-plan the run with "c4ad sync plan".'
+    );
+  }
+  const canonicalDraftRel = `.archdiff/runs/${runId}/draft-report.json`;
+  if (plan.draftReportPath !== canonicalDraftRel) {
+    throw new ArchdiffError(
+      'INVALID_DRAFT_REPORT_PATH',
+      `Run plan draftReportPath "${plan.draftReportPath}" does not match canonical path "${canonicalDraftRel}".`,
+      EXIT_CODES.INVALID_INPUT,
+      'Restore the canonical run plan or re-plan with "c4ad sync plan".'
+    );
+  }
+
   const inputOutcomes: ChangeBrief['inputOutcomes'] = [
     ...plan.repos.map((repo) => ({
       inputType: 'repo' as const,
@@ -1536,9 +1674,14 @@ export function buildDraftReportTemplate(
 
   const firstRepo = plan.repos[0];
   const firstDoc = plan.docs[0];
+  const firstChange = firstRepo?.changedFiles[0];
   const starterEvidence: EvidenceRef[] = firstRepo
-    ? firstRepo.changedFiles[0]
-      ? [{ kind: 'file', repo: firstRepo.alias, sha: firstRepo.toSha, path: firstRepo.changedFiles[0].path }]
+    ? firstChange
+      ? firstChange.status.startsWith('D')
+        ? firstRepo.fromSha
+          ? [{ kind: 'file', repo: firstRepo.alias, sha: firstRepo.fromSha, path: firstChange.path }]
+          : [{ kind: 'commit', repo: firstRepo.alias, sha: firstRepo.toSha }]
+        : [{ kind: 'file', repo: firstRepo.alias, sha: firstRepo.toSha, path: firstChange.path }]
       : [{ kind: 'commit', repo: firstRepo.alias, sha: firstRepo.toSha }]
     : firstDoc
       ? [{ kind: 'doc', path: firstDoc.path, sha256: firstDoc.sha256 ?? firstDoc.previousSha256 ?? '' }]
@@ -1586,21 +1729,67 @@ export function buildDraftReportTemplate(
   };
 
   if (options.write) {
-    const draftFull = path.join(workspaceRoot, plan.draftReportPath);
-    if (fs.existsSync(draftFull) && !options.force) {
+    const tracking = readTracking(workspaceRoot);
+    if (tracking.runs.some((r) => r.runId === runId)) {
       throw new ArchdiffError(
-        'DRAFT_REPORT_EXISTS',
-        `Draft report already exists at ${plan.draftReportPath}.`,
-        EXIT_CODES.INVALID_INPUT,
-        'Pass --force to overwrite the existing draft report.'
+        'RUN_ALREADY_FINISHED',
+        `Run ${runId} is already finished and its draft report cannot be modified.`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Plan a new sync with "c4ad sync plan".'
       );
+    }
+    const state = readRunState(workspaceRoot, runId);
+    if (state.status === 'finished') {
+      throw new ArchdiffError(
+        'RUN_ALREADY_FINISHED',
+        `Run ${runId} is already finished and its draft report cannot be modified.`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Plan a new sync with "c4ad sync plan".'
+      );
+    }
+
+    const draftFull = resolveCanonicalDraftWriteTarget(workspaceRoot, runId);
+    let existingDraftStat: fs.Stats | null = null;
+    try {
+      existingDraftStat = fs.lstatSync(draftFull);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    if (existingDraftStat) {
+      if (existingDraftStat.isSymbolicLink() || !existingDraftStat.isFile()) {
+        throw new ArchdiffError(
+          'INVALID_DRAFT_REPORT_PATH',
+          `Refusing to write to symlinked or non-regular draft report at ${canonicalDraftRel}.`,
+          EXIT_CODES.INVALID_INPUT
+        );
+      }
+      if (!options.force) {
+        throw new ArchdiffError(
+          'DRAFT_REPORT_EXISTS',
+          `Draft report already exists at ${canonicalDraftRel}.`,
+          EXIT_CODES.INVALID_INPUT,
+          'Pass --force to overwrite the existing draft report.'
+        );
+      }
+    }
+
+    if (state.status === 'checked') {
+      atomicWriteJson(getRunStatePath(workspaceRoot, runId), {
+        ...state,
+        status: 'planned',
+        updatedAt: new Date().toISOString(),
+        checkedAt: null,
+        hashes: null,
+        diagnostics: []
+      });
     }
     atomicWriteJson(draftFull, template);
   }
 
   return {
     runId: plan.runId,
-    draftReportPath: plan.draftReportPath,
+    draftReportPath: canonicalDraftRel,
     written: Boolean(options.write),
     template
   };
@@ -1612,15 +1801,19 @@ export function summarizeCheckError(
   exitCode: ExitCode
 ): { code: string; message: string; nextAction?: string } {
   const errorDiags = diagnostics.filter((d) => d.severity === 'error');
-  const hasCheckout = errorDiags.some((d) => CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
-  const hasStale = errorDiags.some((d) => STALE_DIAGNOSTIC_CODES.has(d.code) && !CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
-  const hasValidation = errorDiags.some((d) => !STALE_DIAGNOSTIC_CODES.has(d.code));
+  const checkoutDiags = errorDiags.filter((d) => CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
+  const staleDiags = errorDiags.filter((d) => STALE_DIAGNOSTIC_CODES.has(d.code) && !CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
+  const validationDiags = errorDiags.filter((d) => !STALE_DIAGNOSTIC_CODES.has(d.code));
+
+  const hasCheckout = checkoutDiags.length > 0;
+  const hasStale = staleDiags.length > 0;
+  const hasValidation = validationDiags.length > 0;
 
   let code: string;
   if ((hasCheckout || hasStale) && hasValidation) {
     code = 'CHECK_FAILED_MULTIPLE';
   } else if (hasCheckout && !hasStale) {
-    code = errorDiags.every((d) => d.code === 'REPO_CHECKOUT_INACCESSIBLE')
+    code = checkoutDiags.every((d) => d.code === 'REPO_CHECKOUT_INACCESSIBLE')
       ? 'REPO_CHECKOUT_INACCESSIBLE'
       : 'MISSING_REPO_CHECKOUT';
   } else if (exitCode === EXIT_CODES.BLOCKED_OR_STALE) {
@@ -1639,12 +1832,69 @@ export function summarizeCheckError(
     ? `Check failed for run ${runId} with ${diagnostics.length} diagnostic(s) [${codeSummary}].`
     : `Check failed for run ${runId} with ${diagnostics.length} diagnostic(s).`;
 
-  const uniqueActions = [...new Set(errorDiags.map((d) => d.nextAction).filter((a): a is string => Boolean(a)))];
+  const checkoutActions: string[] = [];
+  const inaccessibleActions = [
+    ...new Set(
+      checkoutDiags
+        .filter((d) => d.code === 'REPO_CHECKOUT_INACCESSIBLE')
+        .map((d) => d.nextAction)
+        .filter((a): a is string => Boolean(a))
+    )
+  ];
+  checkoutActions.push(...inaccessibleActions);
+
+  const missingDiags = checkoutDiags.filter((d) => d.code === 'MISSING_REPO_CHECKOUT');
+  const sandboxMissing = missingDiags.filter((d) => d.nextAction?.includes('workspace-scoped sandbox'));
+  const localMissing = missingDiags.filter((d) => !d.nextAction?.includes('workspace-scoped sandbox'));
+
+  if (sandboxMissing.length === 1) {
+    if (sandboxMissing[0]!.nextAction) checkoutActions.push(sandboxMissing[0]!.nextAction);
+  } else if (sandboxMissing.length > 1) {
+    const aliases = [...new Set(sandboxMissing.map((d) => d.target).filter((t): t is string => Boolean(t)))];
+    checkoutActions.push(
+      `If running inside a workspace-scoped sandbox, re-run with access to the linked checkouts (${aliases.join(', ')}); otherwise relink them with "c4ad repo relink <alias> <path>".`
+    );
+  }
+
+  if (localMissing.length === 1) {
+    if (localMissing[0]!.nextAction) checkoutActions.push(localMissing[0]!.nextAction);
+  } else if (localMissing.length > 1) {
+    const aliases = [...new Set(localMissing.map((d) => d.target).filter((t): t is string => Boolean(t)))];
+    checkoutActions.push(`Relink missing local checkouts (${aliases.join(', ')}) with "c4ad repo relink <alias> <path>".`);
+  }
+
+  const staleActions = [...new Set(staleDiags.map((d) => d.nextAction).filter((a): a is string => Boolean(a)))];
+  const validationActions = [...new Set(validationDiags.map((d) => d.nextAction).filter((a): a is string => Boolean(a)))];
+
+  const categoryLists = [checkoutActions, staleActions, validationActions].filter((list) => list.length > 0);
+  const selectedActions: string[] = [];
+  const seenSelected = new Set<string>();
+
+  for (const list of categoryLists) {
+    if (selectedActions.length >= 3) break;
+    const first = list[0]!;
+    if (!seenSelected.has(first)) {
+      selectedActions.push(first);
+      seenSelected.add(first);
+    }
+  }
+
+  for (const list of categoryLists) {
+    for (const action of list.slice(1)) {
+      if (selectedActions.length >= 3) break;
+      if (!seenSelected.has(action)) {
+        selectedActions.push(action);
+        seenSelected.add(action);
+      }
+    }
+  }
+
+  const totalUniqueActions = new Set([...checkoutActions, ...staleActions, ...validationActions]).size;
   let nextAction: string | undefined;
-  if (uniqueActions.length > 0) {
-    const shownActions = uniqueActions.slice(0, 3).join(' ');
+  if (selectedActions.length > 0) {
+    const shownActions = selectedActions.join(' ');
     nextAction =
-      uniqueActions.length > 3
+      totalUniqueActions > selectedActions.length
         ? `${shownActions} (See data.diagnostics for all ${diagnostics.length} diagnostics.)`
         : shownActions;
   }

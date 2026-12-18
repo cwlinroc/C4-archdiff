@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listTreeAtSha } from '../src/core/git.js';
-import { checkSync, planSync, readSync } from '../src/core/sync.js';
+import { buildDraftReportTemplate, checkSync, finishSync, planSync, readSync } from '../src/core/sync.js';
 import { commitFiles, initGitRepo, makeTempDir, parseCliJson, runCli } from './helpers.js';
 
 const tempDirs: Array<{ dir: string; cleanupPerms?: string[] }> = [];
@@ -84,6 +85,180 @@ describe('R1 bootstrap blockers', () => {
     expect(invalidDiag).toBeDefined();
     expect(invalidDiag?.message).toContain('headline:');
     expect(invalidDiag?.nextAction).toContain('c4ad sync template R1');
+
+    // Authoring guidance covers blocked outcomes, reviewing generated updated statuses, and coverage.limits
+    expect(skillText).toContain('"blocked"');
+    expect(skillText).toContain('starting placeholder');
+    expect(skillText).toContain('MISSING_COVERAGE_LIMITS');
+  });
+
+  it('Blocker 1 follow-up: guards template write destination, enforces run state, and uses fromSha for deletions', () => {
+    const base = makeTempDir();
+    tempDirs.push({ dir: base });
+
+    const repoDir = path.join(base, 'app');
+    const wsDir = path.join(base, 'ws');
+    const sha1 = initGitRepo(repoDir, {
+      'src/index.ts': 'export const app = 1;\n',
+      'src/legacy.ts': 'export const legacy = true;\n'
+    });
+
+    expect(runCli(['init', wsDir, '--name', 'b1-follow', '--json'], base).exitCode).toBe(0);
+    expect(runCli(['repo', 'add', 'app', repoDir, '--json'], wsDir).exitCode).toBe(0);
+    const plan1 = planSync(wsDir).plan!;
+
+    // Invalid runId rejected before lookup
+    expect(() => buildDraftReportTemplate(wsDir, '../outside', { write: true })).toThrow(/INVALID_RUN_ID|Invalid run ID/);
+
+    // Tampered plan.draftReportPath rejected in both --write and --write --force without touching unrelated file
+    const plan1Path = path.join(wsDir, '.archdiff', 'runs', 'R1', 'plan.json');
+    const originalPlanRaw = fs.readFileSync(plan1Path, 'utf-8');
+    const unrelatedFile = path.join(base, 'unrelated.json');
+    fs.writeFileSync(unrelatedFile, '{"keep":true}\n', 'utf-8');
+    const tamperedPlan = { ...JSON.parse(originalPlanRaw), draftReportPath: '../unrelated.json' };
+    fs.writeFileSync(plan1Path, JSON.stringify(tamperedPlan, null, 2), 'utf-8');
+
+    const badWrite = runCli(['sync', 'template', 'R1', '--write', '--json'], wsDir);
+    expect(badWrite.exitCode).toBe(2);
+    expect(parseCliJson(badWrite).error?.code).toBe('INVALID_DRAFT_REPORT_PATH');
+    const badForce = runCli(['sync', 'template', 'R1', '--write', '--force', '--json'], wsDir);
+    expect(badForce.exitCode).toBe(2);
+    expect(parseCliJson(badForce).error?.code).toBe('INVALID_DRAFT_REPORT_PATH');
+    expect(fs.readFileSync(unrelatedFile, 'utf-8')).toBe('{"keep":true}\n');
+
+    // Tampered plan.runId rejected
+    fs.writeFileSync(plan1Path, JSON.stringify({ ...JSON.parse(originalPlanRaw), runId: 'R2' }, null, 2), 'utf-8');
+    expect(runCli(['sync', 'template', 'R1', '--write', '--json'], wsDir).exitCode).toBe(3);
+    fs.writeFileSync(plan1Path, originalPlanRaw, 'utf-8');
+
+    // Symlinked draft-report.json rejected in both --write and --write --force
+    const draft1Path = path.join(wsDir, plan1.draftReportPath);
+    fs.symlinkSync(unrelatedFile, draft1Path);
+    expect(runCli(['sync', 'template', 'R1', '--write', '--json'], wsDir).exitCode).toBe(2);
+    expect(runCli(['sync', 'template', 'R1', '--write', '--force', '--json'], wsDir).exitCode).toBe(2);
+    expect(fs.readFileSync(unrelatedFile, 'utf-8')).toBe('{"keep":true}\n');
+    fs.rmSync(draft1Path, { force: true });
+
+    // Complete R1, pass check, then test forced overwrite invalidates checked state
+    fs.writeFileSync(
+      draft1Path,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: 'R1',
+        generatedAt: new Date().toISOString(),
+        kind: 'bootstrap',
+        headline: 'Baseline',
+        summary: 'Baseline app.',
+        inputOutcomes: [
+          {
+            inputType: 'repo',
+            id: 'app',
+            status: 'updated',
+            reason: 'Mapped baseline',
+            evidence: [{ kind: 'file', repo: 'app', sha: sha1, path: 'src/index.ts' }]
+          }
+        ],
+        findings: [
+          {
+            id: 'F1',
+            title: 'App',
+            kind: 'architecture-overview',
+            observedFacts: ['App exists'],
+            affectedModelIds: [],
+            evidence: [{ kind: 'commit', repo: 'app', sha: sha1 }]
+          }
+        ],
+        changedModelIds: { added: [], modified: [], removed: [] },
+        coverage: { reviewedPaths: ['src/index.ts'], limits: ['Entrypoint only'] },
+        unknowns: [],
+        blockers: []
+      }),
+      'utf-8'
+    );
+    expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+
+    // Forced overwrite resets checked state to planned
+    expect(runCli(['sync', 'template', 'R1', '--write', '--force', '--json'], wsDir).exitCode).toBe(0);
+    const showAfterForce = parseCliJson<{ state: { status: string }; nextAction: string }>(
+      runCli(['sync', 'show', 'R1', '--json'], wsDir)
+    ).data!;
+    expect(showAfterForce.state.status).toBe('planned');
+    expect(showAfterForce.nextAction).toContain('sync check R1');
+    const finishAfterForce = runCli(['sync', 'finish', 'R1', '--json'], wsDir);
+    expect(finishAfterForce.exitCode).toBe(3);
+    expect(parseCliJson(finishAfterForce).error?.code).toBe('RUN_NOT_CHECKED');
+
+    // Restore valid draft, check, and finish R1
+    fs.writeFileSync(
+      draft1Path,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: 'R1',
+        generatedAt: new Date().toISOString(),
+        kind: 'bootstrap',
+        headline: 'Baseline',
+        summary: 'Baseline app.',
+        inputOutcomes: [
+          {
+            inputType: 'repo',
+            id: 'app',
+            status: 'updated',
+            reason: 'Mapped baseline',
+            evidence: [{ kind: 'file', repo: 'app', sha: sha1, path: 'src/index.ts' }]
+          }
+        ],
+        findings: [
+          {
+            id: 'F1',
+            title: 'App',
+            kind: 'architecture-overview',
+            observedFacts: ['App exists'],
+            affectedModelIds: [],
+            evidence: [{ kind: 'commit', repo: 'app', sha: sha1 }]
+          }
+        ],
+        changedModelIds: { added: [], modified: [], removed: [] },
+        coverage: { reviewedPaths: ['src/index.ts'], limits: ['Entrypoint only'] },
+        unknowns: [],
+        blockers: []
+      }),
+      'utf-8'
+    );
+    expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+    expect(runCli(['sync', 'finish', 'R1', '--json'], wsDir).exitCode).toBe(0);
+
+    // Finished run refuses template --write --force, even if local state.json is tampered back to planned
+    const state1Path = path.join(wsDir, '.archdiff', 'runs', 'R1', 'state.json');
+    const savedDraft1 = fs.readFileSync(draft1Path, 'utf-8');
+    fs.writeFileSync(state1Path, JSON.stringify({ ...JSON.parse(fs.readFileSync(state1Path, 'utf-8')), status: 'planned' }, null, 2), 'utf-8');
+    const finishedWrite = runCli(['sync', 'template', 'R1', '--write', '--force', '--json'], wsDir);
+    expect(finishedWrite.exitCode).toBe(3);
+    expect(parseCliJson(finishedWrite).error?.code).toBe('RUN_ALREADY_FINISHED');
+    expect(fs.readFileSync(draft1Path, 'utf-8')).toBe(savedDraft1);
+    // Stdout preview remains available
+    expect(runCli(['sync', 'template', 'R1'], wsDir).exitCode).toBe(0);
+
+    // Deletion-only diff: starter evidence cites fromSha so filling only text fields passes check
+    fs.rmSync(path.join(repoDir, 'src', 'legacy.ts'));
+    execFileSync('git', ['-C', repoDir, 'add', '-A'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repoDir, 'commit', '-m', 'remove legacy'], { stdio: 'ignore' });
+    const plan2 = planSync(wsDir).plan!;
+    expect(plan2.runId).toBe('R2');
+
+    const tpl2 = buildDraftReportTemplate(wsDir, 'R2', { write: true }).template;
+    expect(tpl2.findings[0]?.evidence[0]).toEqual({
+      kind: 'file',
+      repo: 'app',
+      sha: sha1,
+      path: 'src/legacy.ts'
+    });
+    tpl2.headline = 'Remove legacy module';
+    tpl2.summary = 'Deleted unused legacy.ts.';
+    tpl2.inputOutcomes[0]!.reason = 'Removed legacy.ts without model impact.';
+    tpl2.findings[0]!.title = 'Legacy module removed';
+    tpl2.findings[0]!.observedFacts = ['src/legacy.ts was deleted.'];
+    fs.writeFileSync(path.join(wsDir, plan2.draftReportPath), JSON.stringify(tpl2, null, 2), 'utf-8');
+    expect(runCli(['sync', 'check', 'R2', '--json'], wsDir).exitCode).toBe(0);
   });
 
   it('Blocker 2: supports --depth, --dirs-only, and raised --max-lines cap on large trees', () => {
@@ -167,6 +342,84 @@ describe('R1 bootstrap blockers', () => {
     expect(page1.truncated).toBe(true);
     const page2 = readSync(wsDir, 'R1', { repo: 'mono', tree: true, dirsOnly: true, depth: 2, cursor: page1.nextCursor! });
     expect('entries' in page2 && page2.entries).toHaveLength(2);
+
+    // Equivalent path spellings return identical results
+    const normA = listTreeAtSha(repoDir, sha1, 'packages', { dirsOnly: true, depth: 1 }).map((e) => e.path);
+    const normB = listTreeAtSha(repoDir, sha1, './packages/./', { dirsOnly: true, depth: 1 }).map((e) => e.path);
+    const normC = listTreeAtSha(repoDir, sha1, 'packages//.', { dirsOnly: true, depth: 1 }).map((e) => e.path);
+    expect(normB).toEqual(normA);
+    expect(normC).toEqual(normA);
+
+    // Submodule (160000 commit) is excluded from --dirs-only but included when --dirs-only is false
+    execFileSync('git', ['-C', repoDir, 'update-index', '--add', '--cacheinfo', `160000,${sha1},packages/submod`], {
+      stdio: 'ignore'
+    });
+    execFileSync('git', ['-C', repoDir, 'commit', '-m', 'add submodule'], { stdio: 'ignore' });
+    const subSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
+    const dirsBounded = listTreeAtSha(repoDir, subSha, undefined, { dirsOnly: true, depth: 2 });
+    expect(dirsBounded.every((e) => e.type === 'tree')).toBe(true);
+    expect(dirsBounded.map((e) => e.path)).not.toContain('packages/submod');
+    const dirsUnbounded = listTreeAtSha(repoDir, subSha, 'packages', { dirsOnly: true });
+    expect(dirsUnbounded.every((e) => e.type === 'tree')).toBe(true);
+    expect(dirsUnbounded.map((e) => e.path)).not.toContain('packages/submod');
+    const withSubmod = listTreeAtSha(repoDir, subSha, 'packages', { depth: 1 });
+    expect(withSubmod.some((e) => e.path === 'packages/submod' && e.type === 'commit')).toBe(true);
+  });
+
+  it('Blocker 2 follow-up: walks bounded depth without -r and streams >20 MiB listings without ENOBUFS', () => {
+    const base = makeTempDir();
+    tempDirs.push({ dir: base });
+
+    const repoDir = path.join(base, 'huge');
+    const wsDir = path.join(base, 'ws');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['-C', repoDir, 'init'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+
+    const blobSha = execFileSync('git', ['-C', repoDir, 'hash-object', '-w', '--stdin'], {
+      input: 'x\n',
+      encoding: 'utf-8'
+    }).trim();
+    const leafTreeSha = execFileSync('git', ['-C', repoDir, 'mktree'], {
+      input: `100644 blob ${blobSha}\tfile.txt\n`,
+      encoding: 'utf-8'
+    }).trim();
+
+    const longName = 'd'.repeat(55);
+    const midLines = Array.from({ length: 70 }, (_, i) => `040000 tree ${leafTreeSha}\t${longName}-leaf-${String(i).padStart(2, '0')}\n`).join('');
+    const midTreeSha = execFileSync('git', ['-C', repoDir, 'mktree'], { input: midLines, encoding: 'utf-8' }).trim();
+
+    const topLines = Array.from({ length: 25 }, (_, i) => `040000 tree ${midTreeSha}\t${longName}-mid-${String(i).padStart(2, '0')}\n`).join('');
+    const topTreeSha = execFileSync('git', ['-C', repoDir, 'mktree'], { input: topLines, encoding: 'utf-8' }).trim();
+
+    const rootLines = Array.from({ length: 60 }, (_, i) => `040000 tree ${topTreeSha}\t${longName}-top-${String(i).padStart(2, '0')}\n`).join('');
+    const rootTreeSha = execFileSync('git', ['-C', repoDir, 'mktree'], { input: rootLines, encoding: 'utf-8' }).trim();
+
+    const commitSha = execFileSync('git', ['-C', repoDir, 'commit-tree', rootTreeSha, '-m', 'huge tree'], {
+      encoding: 'utf-8'
+    }).trim();
+    execFileSync('git', ['-C', repoDir, 'update-ref', 'refs/heads/main', commitSha], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repoDir, 'symbolic-ref', 'HEAD', 'refs/heads/main'], { stdio: 'ignore' });
+
+    expect(runCli(['init', wsDir, '--name', 'huge-ws', '--json'], base).exitCode).toBe(0);
+    expect(runCli(['repo', 'add', 'huge', repoDir, '--json'], wsDir).exitCode).toBe(0);
+    planSync(wsDir);
+
+    // Bounded depth 1 returns all 60 top-level directories without hitting the 20 MiB buffer limit
+    const depth1Res = runCli(['sync', 'read', 'R1', '--repo', 'huge', '--tree', '--dirs-only', '--depth', '1', '--json'], wsDir);
+    expect(depth1Res.exitCode).toBe(0);
+    const depth1Data = parseCliJson<{ totalEntries: number; entries: Array<{ path: string }> }>(depth1Res).data!;
+    expect(depth1Data.totalEntries).toBe(60);
+    expect(depth1Data.entries).toHaveLength(60);
+
+    // Unbounded --dirs-only streams >20 MiB output without ENOBUFS and paginates accurately
+    const streamRes = runCli(['sync', 'read', 'R1', '--repo', 'huge', '--tree', '--dirs-only', '--max-lines', '10', '--json'], wsDir);
+    expect(streamRes.exitCode).toBe(0);
+    const streamData = parseCliJson<{ totalEntries: number; entries: unknown[]; truncated: boolean }>(streamRes).data!;
+    expect(streamData.totalEntries).toBe(60 + 60 * 25 + 60 * 25 * 70);
+    expect(streamData.entries).toHaveLength(10);
+    expect(streamData.truncated).toBe(true);
   });
 
   it('Blocker 3: distinguishes inaccessible checkouts and external sandbox-hidden checkouts from missing links', () => {
@@ -297,6 +550,276 @@ describe('R1 bootstrap blockers', () => {
     expect(missingCheckJson.data?.diagnostics[0]?.nextAction).toContain('workspace-scoped sandbox');
   });
 
+  it('Blocker 3 follow-up: detects inaccessible .git metadata, loose objects, and worktrees, and deduplicates by repo alias', () => {
+    const base = makeTempDir();
+    const repoDir = path.join(base, 'ext-repo');
+    const wsDir = path.join(base, 'ws');
+    const dotGit = path.join(repoDir, '.git');
+    const objectsDir = path.join(dotGit, 'objects');
+    tempDirs.push({ dir: base, cleanupPerms: [repoDir, dotGit, objectsDir] });
+
+    const sha1 = initGitRepo(repoDir, { 'src/index.ts': 'export const ok = true;\n' });
+    const objFile = path.join(objectsDir, sha1.slice(0, 2), sha1.slice(2));
+    if (fs.existsSync(objFile)) tempDirs[tempDirs.length - 1]!.cleanupPerms!.push(objFile);
+
+    expect(runCli(['init', wsDir, '--name', 'b3-follow', '--json'], base).exitCode).toBe(0);
+    expect(runCli(['repo', 'add', 'app', repoDir, '--json'], wsDir).exitCode).toBe(0);
+    const plan = planSync(wsDir).plan!;
+
+    fs.writeFileSync(
+      path.join(wsDir, 'model', 'system.c4'),
+      `model {
+  user = actor 'User'
+  app = system 'App' {
+    api = container 'API' { description 'API' }
+  }
+  user -> app.api 'Uses'
+}
+`,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(wsDir, 'model', 'views.c4'),
+      `views {
+  view index {
+    title 'System Landscape'
+    include *, app.*
+    autoLayout TopBottom
+  }
+  view recent_changes {
+    title 'Latest Architectural Changes'
+    include * where tag is #added or tag is #modified
+    autoLayout LeftRight
+  }
+}
+`,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(wsDir, plan.draftReportPath),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: 'R1',
+        generatedAt: new Date().toISOString(),
+        kind: 'bootstrap',
+        headline: 'Baseline',
+        summary: 'Baseline app.',
+        inputOutcomes: [
+          {
+            inputType: 'repo',
+            id: 'app',
+            status: 'updated',
+            reason: 'Mapped baseline',
+            evidence: [{ kind: 'file', repo: 'app', sha: sha1, path: 'src/index.ts' }]
+          }
+        ],
+        findings: [
+          {
+            id: 'F1',
+            title: 'App',
+            kind: 'architecture-overview',
+            observedFacts: ['App exists'],
+            affectedModelIds: ['app.api'],
+            evidence: [{ kind: 'commit', repo: 'app', sha: sha1 }]
+          }
+        ],
+        changedModelIds: { added: [], modified: [], removed: [] },
+        coverage: { reviewedPaths: ['src/index.ts'], limits: ['Entrypoint only'] },
+        unknowns: [],
+        blockers: []
+      }),
+      'utf-8'
+    );
+
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) {
+      expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+
+      // 1a. .git mode 0444 (readable but non-traversable)
+      fs.chmodSync(dotGit, 0o444);
+      try {
+        const s = parseCliJson<{ repos: Array<{ state: string }> }>(runCli(['status', '--json'], wsDir)).data!.repos[0]!;
+        expect(s.state).toBe('blocked-inaccessible-repo');
+        expect(parseCliJson(runCli(['sync', 'read', 'R1', '--repo', 'app', '--tree', '--json'], wsDir)).error?.code).toBe('REPO_PATH_INACCESSIBLE');
+        expect(parseCliJson(runCli(['sync', 'finish', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+        expect(parseCliJson(runCli(['sync', 'check', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+      } finally {
+        fs.chmodSync(dotGit, 0o755);
+      }
+
+      // 1b. .git/objects mode 0000
+      expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+      fs.chmodSync(objectsDir, 0o000);
+      try {
+        const s = parseCliJson<{ repos: Array<{ state: string }> }>(runCli(['status', '--json'], wsDir)).data!.repos[0]!;
+        expect(s.state).toBe('blocked-inaccessible-repo');
+        expect(parseCliJson(runCli(['sync', 'read', 'R1', '--repo', 'app', '--tree', '--json'], wsDir)).error?.code).toBe('REPO_PATH_INACCESSIBLE');
+        expect(parseCliJson(runCli(['sync', 'finish', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+        expect(parseCliJson(runCli(['sync', 'check', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+      } finally {
+        fs.chmodSync(objectsDir, 0o755);
+      }
+
+      // 1c. Loose commit object file mode 0000 preserves Git permission failure
+      if (fs.existsSync(objFile)) {
+        expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+        fs.chmodSync(objFile, 0o000);
+        try {
+          expect(parseCliJson(runCli(['sync', 'read', 'R1', '--repo', 'app', '--tree', '--json'], wsDir)).error?.code).toBe('REPO_PATH_INACCESSIBLE');
+          expect(parseCliJson(runCli(['sync', 'finish', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+          expect(parseCliJson(runCli(['sync', 'check', 'R1', '--json'], wsDir)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+        } finally {
+          fs.chmodSync(objFile, 0o444);
+        }
+        expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(0);
+      }
+
+      // 1d. Git worktree (.git file) with inaccessible main .git/objects
+      const wtDir = path.join(base, 'ext-wt');
+      execFileSync('git', ['-C', repoDir, 'worktree', 'add', wtDir, '-b', 'wt-branch'], { stdio: 'ignore' });
+      const wsWt = path.join(base, 'ws-wt');
+      expect(runCli(['init', wsWt, '--name', 'b3-wt', '--json'], base).exitCode).toBe(0);
+      expect(runCli(['repo', 'add', 'app', wtDir, '--json'], wsWt).exitCode).toBe(0);
+      const wtPlan = planSync(wsWt).plan!;
+      fs.writeFileSync(
+        path.join(wsWt, wtPlan.draftReportPath),
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: 'R1',
+          generatedAt: new Date().toISOString(),
+          kind: 'bootstrap',
+          headline: 'Baseline',
+          summary: 'Baseline app.',
+          inputOutcomes: [{ inputType: 'repo', id: 'app', status: 'updated', reason: 'Mapped', evidence: [{ kind: 'commit', repo: 'app', sha: sha1 }] }],
+          findings: [],
+          changedModelIds: { added: [], modified: [], removed: [] },
+          coverage: { reviewedPaths: [], limits: ['Entrypoint only'] },
+          unknowns: [],
+          blockers: []
+        }),
+        'utf-8'
+      );
+      fs.chmodSync(objectsDir, 0o000);
+      try {
+        const s = parseCliJson<{ repos: Array<{ state: string }> }>(runCli(['status', '--json'], wsWt)).data!.repos[0]!;
+        expect(s.state).toBe('blocked-inaccessible-repo');
+        expect(parseCliJson(runCli(['sync', 'check', 'R1', '--json'], wsWt)).error?.code).toBe('REPO_CHECKOUT_INACCESSIBLE');
+      } finally {
+        fs.chmodSync(objectsDir, 0o755);
+      }
+    }
+
+    // Genuine missing history still reports PINNED_OBJECT_MISSING / PINNED_COMMIT_MISSING
+    const planPath = path.join(wsDir, '.archdiff', 'runs', 'R1', 'plan.json');
+    const tamperedPlan = JSON.parse(fs.readFileSync(planPath, 'utf-8')) as { repos: Array<{ toSha: string }> };
+    tamperedPlan.repos[0]!.toSha = 'f'.repeat(40);
+    fs.writeFileSync(planPath, JSON.stringify(tamperedPlan, null, 2), 'utf-8');
+    expect(parseCliJson(runCli(['sync', 'read', 'R1', '--repo', 'app', '--tree', '--json'], wsDir)).error?.code).toBe('PINNED_OBJECT_MISSING');
+    const missingCommitCheck = parseCliJson<{ diagnostics: Array<{ code: string }> }>(runCli(['sync', 'check', 'R1', '--json'], wsDir));
+    expect(missingCommitCheck.data?.diagnostics.some((d) => d.code === 'PINNED_COMMIT_MISSING')).toBe(true);
+
+    // 2. Checkout deduplication across outcomes, findings, and model metadata
+    expect(runCli(['sync', 'check', 'R1', '--json'], wsDir).exitCode).toBe(3); // ensure R1 not finished
+    const wsDedup = path.join(base, 'ws-dedup');
+    const repoDedup = path.join(base, 'repo-dedup');
+    const dSha1 = initGitRepo(repoDedup, { 'src/a.ts': 'export const a = 1;\n' });
+    expect(runCli(['init', wsDedup, '--name', 'dedup', '--json'], base).exitCode).toBe(0);
+    expect(runCli(['repo', 'add', 'app', repoDedup, '--json'], wsDedup).exitCode).toBe(0);
+    const dPlan1 = planSync(wsDedup).plan!;
+    fs.writeFileSync(
+      path.join(wsDedup, 'model', 'system.c4'),
+      `model {\n  user = actor 'User'\n  app = system 'App'\n  user -> app 'Uses'\n}\n`,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(wsDedup, 'model', 'views.c4'),
+      `views {\n  view index {\n    include *\n    autoLayout TopBottom\n  }\n  view recent_changes {\n    include * where tag is #added or tag is #modified\n    autoLayout LeftRight\n  }\n}\n`,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(wsDedup, dPlan1.draftReportPath),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: 'R1',
+        generatedAt: new Date().toISOString(),
+        kind: 'bootstrap',
+        headline: 'H1',
+        summary: 'S1',
+        inputOutcomes: [{ inputType: 'repo', id: 'app', status: 'updated', reason: 'ok', evidence: [{ kind: 'commit', repo: 'app', sha: dSha1 }] }],
+        findings: [],
+        changedModelIds: { added: [], modified: [], removed: [] },
+        coverage: { reviewedPaths: ['src/a.ts'], limits: ['Entrypoint only'] },
+        unknowns: [],
+        blockers: []
+      }),
+      'utf-8'
+    );
+    expect(checkSync(wsDedup, 'R1').ok).toBe(true);
+    finishSync(wsDedup, 'R1');
+
+    const dSha2 = commitFiles(repoDedup, { 'src/b.ts': 'export const b = 2;\n' }, 'add b');
+    const dPlan2 = planSync(wsDedup).plan!;
+    fs.writeFileSync(
+      path.join(wsDedup, 'model', 'system.c4'),
+      `model {
+  user = actor 'User' {
+    #modified
+    metadata {
+      commit 'app@${dSha2.slice(0, 7)}'
+      changeSummary 'User calls new endpoint'
+      businessReason 'New capability'
+    }
+  }
+  app = system 'App' {
+    #modified
+    metadata {
+      commit 'app@${dSha2.slice(0, 7)}'
+      changeSummary 'Added b.ts'
+      businessReason 'New capability'
+    }
+  }
+  user -> app 'Uses'
+}
+`,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(wsDedup, dPlan2.draftReportPath),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: 'R2',
+        generatedAt: new Date().toISOString(),
+        kind: 'diff',
+        headline: 'H2',
+        summary: 'S2',
+        inputOutcomes: [{ inputType: 'repo', id: 'app', status: 'updated', reason: 'ok', evidence: [{ kind: 'commit', repo: 'app', sha: dSha2 }] }],
+        findings: [
+          {
+            id: 'F1',
+            title: 'Added b',
+            kind: 'behavior-change',
+            observedFacts: ['Added b.ts'],
+            affectedModelIds: ['app'],
+            evidence: [{ kind: 'commit', repo: 'app', sha: dSha2 }]
+          }
+        ],
+        changedModelIds: { added: [], modified: ['user', 'app'], removed: [] },
+        coverage: { reviewedPaths: ['src/b.ts'], limits: [] },
+        unknowns: [],
+        blockers: []
+      }),
+      'utf-8'
+    );
+
+    fs.rmSync(repoDedup, { recursive: true, force: true });
+    const dedupCheck = runCli(['sync', 'check', 'R2', '--json'], wsDedup);
+    expect(dedupCheck.exitCode).toBe(3);
+    const dedupDiags = parseCliJson<{ diagnostics: Array<{ code: string; target?: string }> }>(dedupCheck).data!.diagnostics;
+    expect(dedupDiags.filter((d) => d.code === 'MISSING_REPO_CHECKOUT')).toEqual([
+      expect.objectContaining({ code: 'MISSING_REPO_CHECKOUT', target: 'app' })
+    ]);
+  });
+
   it('Blocker 4: surfaces mixed stale/checkout and validation categories in sync check --json top-level error', () => {
     const base = makeTempDir();
     tempDirs.push({ dir: base });
@@ -366,5 +889,28 @@ describe('R1 bootstrap blockers', () => {
     const pureStaleCli = runCli(['sync', 'check', 'R1', '--json'], ws2);
     expect(pureStaleCli.exitCode).toBe(3);
     expect(parseCliJson(pureStaleCli).error?.code).toBe('RUN_STALE');
+
+    // Three missing external checkouts + invalid draft still reserve a nextAction slot for draft guidance
+    const ws3 = path.join(base, 'ws3');
+    expect(runCli(['init', ws3, '--name', 'b4-three', '--json'], base).exitCode).toBe(0);
+    const rDirs = ['app1', 'app2', 'app3'].map((alias) => {
+      const dir = path.join(base, `ext-${alias}`);
+      initGitRepo(dir, { 'src/index.ts': 'export const ok = true;\n' });
+      expect(runCli(['repo', 'add', alias, dir, '--json'], ws3).exitCode).toBe(0);
+      return dir;
+    });
+    const plan3 = planSync(ws3).plan!;
+    fs.writeFileSync(path.join(ws3, plan3.draftReportPath), '{}', 'utf-8');
+    for (const dir of rDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const threeMixed = runCli(['sync', 'check', 'R1', '--json'], ws3);
+    expect(threeMixed.exitCode).toBe(3);
+    const threeJson = parseCliJson(threeMixed);
+    expect(threeJson.error?.code).toBe('CHECK_FAILED_MULTIPLE');
+    expect(threeJson.error?.nextAction).toContain('app1');
+    expect(threeJson.error?.nextAction).toContain('app2');
+    expect(threeJson.error?.nextAction).toContain('app3');
+    expect(threeJson.error?.nextAction).toContain('c4ad sync template R1');
   });
 });

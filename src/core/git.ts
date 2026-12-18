@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EXIT_CODES, type PlannedCommit } from '../schemas/index.js';
 import { ArchdiffError } from './errors.js';
@@ -11,29 +12,76 @@ const READ_ONLY_GIT_ENV: NodeJS.ProcessEnv = {
   GIT_NO_LAZY_FETCH: '1'
 };
 
+function isGitAccessFailure(errno?: string, stderr?: string): string | null {
+  if (errno === 'EACCES' || errno === 'EPERM') return errno;
+  if (stderr) {
+    if (/permission denied/i.test(stderr)) return 'EACCES';
+    if (/operation not permitted/i.test(stderr)) return 'EPERM';
+  }
+  return null;
+}
+
+function makeInaccessibleCheckoutError(detail?: string): ArchdiffError {
+  return new ArchdiffError(
+    'REPO_PATH_INACCESSIBLE',
+    detail
+      ? `Local repository checkout or Git metadata is not accessible: ${detail}`
+      : 'Local repository checkout or Git metadata is not accessible.',
+    EXIT_CODES.BLOCKED_OR_STALE,
+    'Check filesystem permissions or re-run outside a workspace-scoped sandbox with access to the linked checkout.'
+  );
+}
+
 export function runGitRaw(repoPath: string, args: string[]): string {
-  return execFileSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
+  const res = spawnSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
     encoding: 'utf-8',
     maxBuffer: MAX_GIT_BUFFER,
     env: READ_ONLY_GIT_ENV
   });
+  if (res.error || res.status !== 0) {
+    const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+    const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+    const accessErrno = isGitAccessFailure(errno, stderr);
+    if (accessErrno) {
+      throw makeInaccessibleCheckoutError(stderr || accessErrno);
+    }
+    if (res.error) throw res.error;
+    throw new Error(stderr || `git ${args[0] ?? ''} exited with status ${res.status}`);
+  }
+  return res.stdout ?? '';
 }
 
 export function runGit(repoPath: string, args: string[]): string {
   return runGitRaw(repoPath, args).trimEnd();
 }
 
-export function tryRunGitRaw(repoPath: string, args: string[]): string | null {
-  try {
-    return execFileSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
-      encoding: 'utf-8',
-      maxBuffer: MAX_GIT_BUFFER,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: READ_ONLY_GIT_ENV
-    });
-  } catch {
-    return null;
+export function tryRunGitDetailed(
+  repoPath: string,
+  args: string[]
+): { ok: true; stdout: string } | { ok: false; inaccessible: boolean; errno?: string; stderr: string } {
+  const res = spawnSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
+    encoding: 'utf-8',
+    maxBuffer: MAX_GIT_BUFFER,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: READ_ONLY_GIT_ENV
+  });
+  if (!res.error && res.status === 0) {
+    return { ok: true, stdout: res.stdout ?? '' };
   }
+  const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+  const accessErrno = isGitAccessFailure(errno, stderr);
+  return {
+    ok: false,
+    inaccessible: Boolean(accessErrno),
+    errno: accessErrno ?? errno,
+    stderr
+  };
+}
+
+export function tryRunGitRaw(repoPath: string, args: string[]): string | null {
+  const res = tryRunGitDetailed(repoPath, args);
+  return res.ok ? res.stdout : null;
 }
 
 export function tryRunGit(repoPath: string, args: string[]): string | null {
@@ -41,16 +89,31 @@ export function tryRunGit(repoPath: string, args: string[]): string | null {
   return raw === null ? null : raw.trimEnd();
 }
 
-export function isAncestor(repoPath: string, ancestorSha: string, descendantSha: string): boolean {
-  try {
-    execFileSync('git', ['--no-optional-locks', '-C', repoPath, 'merge-base', '--is-ancestor', ancestorSha, descendantSha], {
-      stdio: 'ignore',
+export function checkIsAncestor(
+  repoPath: string,
+  ancestorSha: string,
+  descendantSha: string
+): 'yes' | 'no' | 'inaccessible' {
+  const res = spawnSync(
+    'git',
+    ['--no-optional-locks', '-C', repoPath, 'merge-base', '--is-ancestor', ancestorSha, descendantSha],
+    {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: READ_ONLY_GIT_ENV
-    });
-    return true;
-  } catch {
-    return false;
+    }
+  );
+  if (!res.error && res.status === 0) return 'yes';
+  const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+  if (isGitAccessFailure(errno, stderr)) {
+    return 'inaccessible';
   }
+  return 'no';
+}
+
+export function isAncestor(repoPath: string, ancestorSha: string, descendantSha: string): boolean {
+  return checkIsAncestor(repoPath, ancestorSha, descendantSha) === 'yes';
 }
 
 export type LocalCheckoutCheckResult =
@@ -65,9 +128,48 @@ function isOutsideWorkspace(targetPath: string, workspaceRoot?: string): boolean
   return rel.startsWith('..') || path.isAbsolute(rel);
 }
 
+function checkExistingDirAccess(
+  dirPath: string,
+  outsideWorkspace: boolean
+): LocalCheckoutCheckResult | null {
+  try {
+    const stat = fs.statSync(dirPath);
+    if (!stat.isDirectory()) return null;
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.X_OK);
+    return null;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+    }
+    return null;
+  }
+}
+
+function checkExistingFileAccess(
+  filePath: string,
+  outsideWorkspace: boolean
+): LocalCheckoutCheckResult | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return null;
+    fs.accessSync(filePath, fs.constants.R_OK);
+    return null;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+    }
+    return null;
+  }
+}
+
 /**
- * Checks whether a linked local repository checkout exists and is readable/traversable,
- * distinguishing permission/sandbox errors (EACCES/EPERM) from missing directories.
+ * Checks whether a linked local repository checkout and its Git metadata exist
+ * and are readable/traversable, distinguishing permission/sandbox errors (EACCES/EPERM)
+ * from missing directories.
  */
 export function checkLocalRepoCheckout(
   repoPath: string | null | undefined,
@@ -76,7 +178,7 @@ export function checkLocalRepoCheckout(
   if (!repoPath) {
     return { ok: false, kind: 'unlinked' };
   }
-  const outsideWorkspace = isOutsideWorkspace(repoPath, workspaceRoot);
+  let outsideWorkspace = isOutsideWorkspace(repoPath, workspaceRoot);
   try {
     const stat = fs.statSync(repoPath);
     if (!stat.isDirectory()) {
@@ -91,12 +193,87 @@ export function checkLocalRepoCheckout(
     return { ok: false, kind: 'missing', errno: code, outsideWorkspace };
   }
 
+  const dotGit = path.join(repoPath, '.git');
+  let gitDir: string | null = null;
   try {
-    fs.accessSync(path.join(repoPath, '.git'), fs.constants.R_OK);
+    const dotGitStat = fs.statSync(dotGit);
+    if (dotGitStat.isDirectory()) {
+      fs.accessSync(dotGit, fs.constants.R_OK | fs.constants.X_OK);
+      gitDir = dotGit;
+    } else if (dotGitStat.isFile()) {
+      fs.accessSync(dotGit, fs.constants.R_OK);
+      const content = fs.readFileSync(dotGit, 'utf-8');
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (match?.[1]) {
+        gitDir = path.resolve(repoPath, match[1].trim());
+        outsideWorkspace = outsideWorkspace || isOutsideWorkspace(gitDir, workspaceRoot);
+        try {
+          const gitDirStat = fs.statSync(gitDir);
+          if (!gitDirStat.isDirectory()) {
+            return { ok: false, kind: 'missing', errno: 'ENOTDIR', outsideWorkspace };
+          }
+          fs.accessSync(gitDir, fs.constants.R_OK | fs.constants.X_OK);
+        } catch (gitDirErr: unknown) {
+          const code = (gitDirErr as NodeJS.ErrnoException).code;
+          if (code === 'EACCES' || code === 'EPERM') {
+            return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+          }
+          return { ok: false, kind: 'missing', errno: code, outsideWorkspace };
+        }
+      }
+    }
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EACCES' || code === 'EPERM') {
       return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+    }
+  }
+
+  if (gitDir) {
+    const gitDirsToCheck = [gitDir];
+    const commonDirFile = path.join(gitDir, 'commondir');
+    try {
+      const commonStat = fs.statSync(commonDirFile);
+      if (commonStat.isFile()) {
+        fs.accessSync(commonDirFile, fs.constants.R_OK);
+        const relCommon = fs.readFileSync(commonDirFile, 'utf-8').trim();
+        if (relCommon) {
+          const commonGitDir = path.resolve(gitDir, relCommon);
+          outsideWorkspace = outsideWorkspace || isOutsideWorkspace(commonGitDir, workspaceRoot);
+          try {
+            const cStat = fs.statSync(commonGitDir);
+            if (!cStat.isDirectory()) {
+              return { ok: false, kind: 'missing', errno: 'ENOTDIR', outsideWorkspace };
+            }
+            fs.accessSync(commonGitDir, fs.constants.R_OK | fs.constants.X_OK);
+            if (commonGitDir !== gitDir) {
+              gitDirsToCheck.push(commonGitDir);
+            }
+          } catch (cErr: unknown) {
+            const code = (cErr as NodeJS.ErrnoException).code;
+            if (code === 'EACCES' || code === 'EPERM') {
+              return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+            }
+            return { ok: false, kind: 'missing', errno: code, outsideWorkspace };
+          }
+        }
+      }
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+      }
+    }
+
+    for (const dir of gitDirsToCheck) {
+      for (const subDir of ['objects', 'objects/pack', 'objects/info', 'refs']) {
+        const res = checkExistingDirAccess(path.join(dir, subDir), outsideWorkspace);
+        if (res) return res;
+      }
+      for (const file of ['HEAD', 'packed-refs', 'config']) {
+        const res = checkExistingFileAccess(path.join(dir, file), outsideWorkspace);
+        if (res) return res;
+      }
     }
   }
 
@@ -134,32 +311,64 @@ export function verifyGitRoot(candidatePath: string): string {
   return fs.realpathSync(topLevel.trim());
 }
 
-export function gitObjectExists(repoPath: string, spec: string): boolean {
-  try {
-    execFileSync('git', ['--no-optional-locks', '-C', repoPath, 'cat-file', '-e', spec], {
-      stdio: 'ignore',
-      env: READ_ONLY_GIT_ENV
-    });
-    return true;
-  } catch {
-    return false;
+export function checkGitObject(
+  repoPath: string,
+  spec: string
+): { status: 'exists' | 'missing' | 'inaccessible'; errno?: string; detail?: string } {
+  const res = spawnSync('git', ['--no-optional-locks', '-C', repoPath, 'cat-file', '-e', spec], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: READ_ONLY_GIT_ENV
+  });
+  if (!res.error && res.status === 0) {
+    return { status: 'exists' };
   }
+  const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+  const accessErrno = isGitAccessFailure(errno, stderr);
+  if (accessErrno) {
+    return { status: 'inaccessible', errno: accessErrno, detail: stderr || accessErrno };
+  }
+  return { status: 'missing', errno, detail: stderr || undefined };
 }
 
-export function disambiguateCommitPrefix(repoPath: string, hexPrefix: string): string[] {
-  if (!/^[0-9a-f]{4,64}$/i.test(hexPrefix)) return [];
-  const raw = tryRunGit(repoPath, ['rev-parse', `--disambiguate=${hexPrefix}`]);
-  if (!raw) return [];
+export function gitObjectExists(repoPath: string, spec: string): boolean {
+  return checkGitObject(repoPath, spec).status === 'exists';
+}
+
+export function disambiguateCommitPrefixDetailed(
+  repoPath: string,
+  hexPrefix: string
+): { ok: true; matches: string[] } | { ok: false; inaccessible: true; errno: string } {
+  if (!/^[0-9a-f]{4,64}$/i.test(hexPrefix)) return { ok: true, matches: [] };
+  const rawRes = tryRunGitDetailed(repoPath, ['rev-parse', `--disambiguate=${hexPrefix}`]);
+  if (!rawRes.ok) {
+    if (rawRes.inaccessible) {
+      return { ok: false, inaccessible: true, errno: rawRes.errno ?? 'EACCES' };
+    }
+    return { ok: true, matches: [] };
+  }
   const matches: string[] = [];
-  for (const line of raw.split('\n')) {
+  for (const line of rawRes.stdout.trimEnd().split('\n')) {
     const oid = line.trim();
     if (!oid) continue;
-    const objType = tryRunGit(repoPath, ['cat-file', '-t', oid])?.trim();
-    if (objType === 'commit') {
+    const typeRes = tryRunGitDetailed(repoPath, ['cat-file', '-t', oid]);
+    if (!typeRes.ok) {
+      if (typeRes.inaccessible) {
+        return { ok: false, inaccessible: true, errno: typeRes.errno ?? 'EACCES' };
+      }
+      continue;
+    }
+    if (typeRes.stdout.trim() === 'commit') {
       matches.push(oid);
     }
   }
-  return matches;
+  return { ok: true, matches };
+}
+
+export function disambiguateCommitPrefix(repoPath: string, hexPrefix: string): string[] {
+  const res = disambiguateCommitPrefixDetailed(repoPath, hexPrefix);
+  return res.ok ? res.matches : [];
 }
 
 export interface RepoProbeResult {
@@ -193,25 +402,31 @@ export function probeRepo(
   lastSyncedSha: string | null,
   workspaceRoot?: string
 ): RepoProbeResult {
+  const makeInaccessibleProbe = (): RepoProbeResult => ({
+    state: 'blocked-inaccessible-repo',
+    branch: null,
+    localHeadSha: null,
+    targetRef: configuredRef,
+    targetSha: null,
+    upstreamRef: null,
+    upstreamSha: null,
+    localHeadBehindUpstream: 0,
+    dirtyFilesCount: 0,
+    commits: [],
+    changedFiles: [],
+    diffStat: '',
+    nextAction: 'Check filesystem permissions or re-run outside a workspace-scoped sandbox with access to the linked checkout.'
+  });
+
   const access = checkLocalRepoCheckout(repoPath, workspaceRoot);
   if (!access.ok && access.kind === 'inaccessible') {
-    return {
-      state: 'blocked-inaccessible-repo',
-      branch: null,
-      localHeadSha: null,
-      targetRef: configuredRef,
-      targetSha: null,
-      upstreamRef: null,
-      upstreamSha: null,
-      localHeadBehindUpstream: 0,
-      dirtyFilesCount: 0,
-      commits: [],
-      changedFiles: [],
-      diffStat: '',
-      nextAction: 'Check filesystem permissions or re-run outside a workspace-scoped sandbox with access to the linked checkout.'
-    };
+    return makeInaccessibleProbe();
   }
-  if (!repoPath || !access.ok || !tryRunGit(repoPath, ['rev-parse', '--is-inside-work-tree'])) {
+  const insideWorkTree = repoPath && access.ok ? tryRunGitDetailed(repoPath, ['rev-parse', '--is-inside-work-tree']) : null;
+  if (insideWorkTree && !insideWorkTree.ok && insideWorkTree.inaccessible) {
+    return makeInaccessibleProbe();
+  }
+  if (!repoPath || !access.ok || !insideWorkTree?.ok) {
     const nextAction =
       !access.ok && access.kind === 'missing' && access.outsideWorkspace
         ? 'If running inside a workspace-scoped sandbox, re-run with access to the linked checkout; otherwise relink with "c4ad repo relink <alias> <path>".'
@@ -233,8 +448,12 @@ export function probeRepo(
     };
   }
 
-  const localHeadSha = tryRunGit(repoPath, ['rev-parse', 'HEAD'])?.trim() ?? null;
-  const branch = tryRunGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() ?? null;
+  const headRes = tryRunGitDetailed(repoPath, ['rev-parse', 'HEAD']);
+  if (!headRes.ok && headRes.inaccessible) return makeInaccessibleProbe();
+  const branchRes = tryRunGitDetailed(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!branchRes.ok && branchRes.inaccessible) return makeInaccessibleProbe();
+  const localHeadSha = headRes.ok ? headRes.stdout.trim() || null : null;
+  const branch = branchRes.ok ? branchRes.stdout.trim() || null : null;
 
   if (!localHeadSha) {
     return {
@@ -283,7 +502,9 @@ export function probeRepo(
 
   // Strictly resolve configuredRef (default 'HEAD'), never auto-selecting upstream.
   const targetRef = configuredRef || 'HEAD';
-  const targetSha = tryRunGit(repoPath, ['rev-parse', `${targetRef}^{commit}`])?.trim() ?? null;
+  const targetRes = tryRunGitDetailed(repoPath, ['rev-parse', `${targetRef}^{commit}`]);
+  if (!targetRes.ok && targetRes.inaccessible) return makeInaccessibleProbe();
+  const targetSha = targetRes.ok ? targetRes.stdout.trim() || null : null;
   if (!targetSha) {
     return {
       state: 'blocked-invalid-ref',
@@ -320,7 +541,11 @@ export function probeRepo(
     };
   }
 
-  if (!gitObjectExists(repoPath, `${lastSyncedSha}^{commit}`)) {
+  const baseCheck = checkGitObject(repoPath, `${lastSyncedSha}^{commit}`);
+  if (baseCheck.status === 'inaccessible') {
+    return makeInaccessibleProbe();
+  }
+  if (baseCheck.status === 'missing') {
     return {
       state: 'blocked-missing-base',
       branch,
@@ -356,8 +581,13 @@ export function probeRepo(
     };
   }
 
-  const baseIsAncestor = isAncestor(repoPath, lastSyncedSha, targetSha);
-  const targetIsAncestor = isAncestor(repoPath, targetSha, lastSyncedSha);
+  const baseAncStatus = checkIsAncestor(repoPath, lastSyncedSha, targetSha);
+  const targetAncStatus = checkIsAncestor(repoPath, targetSha, lastSyncedSha);
+  if (baseAncStatus === 'inaccessible' || targetAncStatus === 'inaccessible') {
+    return makeInaccessibleProbe();
+  }
+  const baseIsAncestor = baseAncStatus === 'yes';
+  const targetIsAncestor = targetAncStatus === 'yes';
 
   if (!baseIsAncestor && targetIsAncestor) {
     const aheadCount =
@@ -398,7 +628,19 @@ export function probeRepo(
   }
 
   const range = `${lastSyncedSha}..${targetSha}`;
-  const logRaw = runGit(repoPath, ['log', '--format=%H%x09%h%x09%aI%x09%s', range]);
+  let logRaw = '';
+  let diffStat = '';
+  let nameStatusRaw = '';
+  try {
+    logRaw = runGit(repoPath, ['log', '--format=%H%x09%h%x09%aI%x09%s', range]);
+    diffStat = readDiff(repoPath, range, '--stat').trimEnd();
+    nameStatusRaw = runGitRaw(repoPath, ['diff', '--find-renames', '--name-status', '-z', range]);
+  } catch (err) {
+    if (err instanceof ArchdiffError && err.code === 'REPO_PATH_INACCESSIBLE') {
+      return makeInaccessibleProbe();
+    }
+    throw err;
+  }
   const commits: PlannedCommit[] = logRaw
     ? logRaw
         .split('\n')
@@ -414,8 +656,6 @@ export function probeRepo(
         })
     : [];
 
-  const diffStat = readDiff(repoPath, range, '--stat').trimEnd();
-  const nameStatusRaw = runGitRaw(repoPath, ['diff', '--find-renames', '--name-status', '-z', range]);
   const changedFiles: Array<{ status: string; path: string; previousPath?: string }> = [];
   if (nameStatusRaw) {
     const tokens = nameStatusRaw.split('\0');
@@ -456,66 +696,215 @@ export function probeRepo(
   };
 }
 
-export function listTreeAtSha(
+export type GitTreeEntry = {
+  mode: string;
+  type: string;
+  sha: string;
+  path: string;
+};
+
+export function normalizeGitSubPath(subPath?: string): string | undefined {
+  if (!subPath) return undefined;
+  const posix = subPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!posix) return undefined;
+  const normalized = path.posix.normalize(posix).replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!normalized || normalized === '.') return undefined;
+  if (normalized === '..' || normalized.startsWith('../')) {
+    throw new ArchdiffError(
+      'INVALID_PATH',
+      `Repository path "${subPath}" escapes the repository root.`,
+      EXIT_CODES.INVALID_INPUT
+    );
+  }
+  return normalized;
+}
+
+function parseLsTreeRecord(record: string): GitTreeEntry | null {
+  if (!record) return null;
+  const tabIdx = record.indexOf('\t');
+  if (tabIdx === -1) return null;
+  const meta = record.slice(0, tabIdx).split(' ');
+  const filePath = record.slice(tabIdx + 1);
+  return {
+    mode: meta[0] ?? '',
+    type: meta[1] ?? 'blob',
+    sha: meta[2] ?? '',
+    path: filePath
+  };
+}
+
+function streamGitLsTree(repoPath: string, args: string[], onEntry: (entry: GitTreeEntry) => void): void {
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `c4ad-lstree-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`
+  );
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpFile, 'wx+');
+    const res = spawnSync('git', ['--no-optional-locks', '-C', repoPath, ...args], {
+      stdio: ['ignore', fd, 'pipe'],
+      encoding: 'utf-8',
+      env: READ_ONLY_GIT_ENV
+    });
+    if (res.error || res.status !== 0) {
+      const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+      const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+      const accessErrno = isGitAccessFailure(errno, stderr);
+      if (accessErrno) {
+        throw makeInaccessibleCheckoutError(stderr || accessErrno);
+      }
+      if (res.error) throw res.error;
+      throw new Error(stderr || `git ls-tree exited with status ${res.status}`);
+    }
+
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    let pos = 0;
+    let remainder: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, pos);
+      if (bytesRead === 0) break;
+      pos += bytesRead;
+      const combined = remainder.length > 0 ? Buffer.concat([remainder, chunkBuf.subarray(0, bytesRead)]) : chunkBuf.subarray(0, bytesRead);
+      let startIdx = 0;
+      while (true) {
+        const nulIdx = combined.indexOf(0, startIdx);
+        if (nulIdx === -1) break;
+        if (nulIdx > startIdx) {
+          const entry = parseLsTreeRecord(combined.subarray(startIdx, nulIdx).toString('utf-8'));
+          if (entry) onEntry(entry);
+        }
+        startIdx = nulIdx + 1;
+      }
+      remainder = startIdx < combined.length ? Buffer.from(combined.subarray(startIdx)) : Buffer.alloc(0);
+    }
+    if (remainder.length > 0) {
+      const entry = parseLsTreeRecord(remainder.toString('utf-8'));
+      if (entry) onEntry(entry);
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
+export function listTreePageAtSha(
   repoPath: string,
   sha: string,
   subPath?: string,
-  options: { depth?: number; dirsOnly?: boolean } = {}
-): Array<{ mode: string; type: string; sha: string; path: string }> {
-  const normalizedSubPath = subPath?.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
-  const effectiveSubPath = normalizedSubPath && normalizedSubPath !== '.' ? normalizedSubPath : undefined;
+  options: { depth?: number; dirsOnly?: boolean; start?: number; pageSize?: number } = {}
+): { totalEntries: number; entries: GitTreeEntry[] } {
+  const effectiveSubPath = normalizeGitSubPath(subPath);
+  const start = Math.max(0, options.start ?? 0);
+  const pageSize = Math.max(0, options.pageSize ?? Number.MAX_SAFE_INTEGER);
+  let totalEntries = 0;
+  const pageEntries: GitTreeEntry[] = [];
+
+  const emit = (entry: GitTreeEntry) => {
+    if (options.dirsOnly && entry.type !== 'tree') return;
+    if (totalEntries >= start && pageEntries.length < pageSize) {
+      pageEntries.push(entry);
+    }
+    totalEntries++;
+  };
+
+  if (options.depth !== undefined) {
+    const maxDepth = options.depth;
+    if (maxDepth <= 0) {
+      return { totalEntries: 0, entries: [] };
+    }
+
+    const walkTree = (treeSha: string, prefix: string, level: number) => {
+      const levelArgs = ['--literal-pathspecs', 'ls-tree'];
+      if (options.dirsOnly) levelArgs.push('-d');
+      levelArgs.push('-z', treeSha);
+
+      if (level >= maxDepth) {
+        streamGitLsTree(repoPath, levelArgs, (entry) => {
+          emit({
+            ...entry,
+            path: prefix ? `${prefix}/${entry.path}` : entry.path
+          });
+        });
+        return;
+      }
+
+      const immediate: GitTreeEntry[] = [];
+      streamGitLsTree(repoPath, levelArgs, (entry) => {
+        immediate.push({
+          ...entry,
+          path: prefix ? `${prefix}/${entry.path}` : entry.path
+        });
+      });
+
+      for (const entry of immediate) {
+        emit(entry);
+        if (entry.type === 'tree') {
+          walkTree(entry.sha, entry.path, level + 1);
+        }
+      }
+    };
+
+    if (effectiveSubPath) {
+      let targetEntry: GitTreeEntry | null = null;
+      streamGitLsTree(repoPath, ['--literal-pathspecs', 'ls-tree', '-z', sha, '--', effectiveSubPath], (entry) => {
+        if (!targetEntry) targetEntry = entry;
+      });
+      if (!targetEntry) {
+        return { totalEntries: 0, entries: [] };
+      }
+      const found = targetEntry as GitTreeEntry;
+      if (found.type !== 'tree') {
+        emit(found);
+        return { totalEntries, entries: pageEntries };
+      }
+      walkTree(found.sha, effectiveSubPath, 1);
+      return { totalEntries, entries: pageEntries };
+    }
+
+    walkTree(sha, '', 1);
+    return { totalEntries, entries: pageEntries };
+  }
 
   const args = ['--literal-pathspecs', 'ls-tree', '-r'];
   if (options.dirsOnly) {
     args.push('-d');
-  } else if (options.depth !== undefined) {
-    args.push('-t');
   }
   args.push('-z', sha);
   if (effectiveSubPath) {
     args.push('--', effectiveSubPath);
   }
-  const raw = runGitRaw(repoPath, args);
-  if (!raw) return [];
-  const entries = raw
-    .split('\0')
-    .filter(Boolean)
-    .map((line) => {
-      const tabIdx = line.indexOf('\t');
-      const meta = line.slice(0, tabIdx).split(' ');
-      const filePath = line.slice(tabIdx + 1);
-      return {
-        mode: meta[0] ?? '',
-        type: meta[1] ?? 'blob',
-        sha: meta[2] ?? '',
-        path: filePath
-      };
-    });
 
-  if (options.depth === undefined && !options.dirsOnly) {
-    return entries;
-  }
-
-  return entries.filter((entry) => {
+  streamGitLsTree(repoPath, args, (entry) => {
     if (effectiveSubPath) {
       if (entry.path === effectiveSubPath) {
-        return entry.type !== 'tree';
+        if (entry.type === 'tree') return;
+      } else if (!entry.path.startsWith(`${effectiveSubPath}/`)) {
+        return;
       }
-      if (!entry.path.startsWith(`${effectiveSubPath}/`)) {
-        return false;
-      }
-      if (options.depth !== undefined) {
-        const relDepth = entry.path.slice(effectiveSubPath.length + 1).split('/').length;
-        return relDepth <= options.depth;
-      }
-      return true;
     }
-    if (options.depth !== undefined) {
-      const relDepth = entry.path.split('/').length;
-      return relDepth <= options.depth;
-    }
-    return true;
+    emit(entry);
   });
+
+  return { totalEntries, entries: pageEntries };
+}
+
+export function listTreeAtSha(
+  repoPath: string,
+  sha: string,
+  subPath?: string,
+  options: { depth?: number; dirsOnly?: boolean } = {}
+): GitTreeEntry[] {
+  return listTreePageAtSha(repoPath, sha, subPath, {
+    ...options,
+    start: 0,
+    pageSize: Number.MAX_SAFE_INTEGER
+  }).entries;
 }
 
 function splitLinesPreservingNewlines(raw: string): string[] {
@@ -666,7 +1055,10 @@ export function readFileAtSha(
   let raw: string;
   try {
     raw = runGitRaw(repoPath, ['cat-file', 'blob', spec]);
-  } catch {
+  } catch (err) {
+    if (err instanceof ArchdiffError && err.code === 'REPO_PATH_INACCESSIBLE') {
+      throw err;
+    }
     throw new ArchdiffError(
       'GIT_FILE_NOT_FOUND',
       `File "${normalized}" does not exist at commit ${sha.slice(0, 9)}.`,
