@@ -32,6 +32,7 @@ export const RepoStatusSummarySchema = z.object({
     'in-sync',
     'forward-diff',
     'blocked-missing-repo',
+    'blocked-inaccessible-repo',
     'blocked-missing-base',
     'blocked-tracking-ahead',
     'blocked-diverged',

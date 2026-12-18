@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ZodError } from 'zod';
 import {
   AliasSchema,
   ChangeBriefSchema,
@@ -22,6 +23,7 @@ import {
 import { scanDocs, snapshotDocToRun } from './docs.js';
 import { ArchdiffError } from './errors.js';
 import {
+  checkLocalRepoCheckout,
   disambiguateCommitPrefix,
   gitObjectExists,
   isAncestor,
@@ -275,7 +277,7 @@ function collectWorkspaceStatus(workspaceRoot: string): {
       continue;
     }
 
-    const probe = probeRepo(localLink.localPath, repoCfg.ref, lastSyncedSha);
+    const probe = probeRepo(localLink.localPath, repoCfg.ref, lastSyncedSha, workspaceRoot);
     const mapped = mapFilesWithRules(probe.changedFiles, repoCfg.componentRules);
     probes.set(alias, probe);
     mappedByAlias.set(alias, mapped);
@@ -796,6 +798,42 @@ export function showSync(
   };
 }
 
+function describeUnavailableCheckout(
+  alias: string,
+  repoPath: string | undefined,
+  workspaceRoot: string
+): {
+  code: 'REPO_PATH_INACCESSIBLE' | 'REPO_PATH_NOT_FOUND';
+  checkCode: 'REPO_CHECKOUT_INACCESSIBLE' | 'MISSING_REPO_CHECKOUT';
+  message: string;
+  nextAction: string;
+} | null {
+  const access = checkLocalRepoCheckout(repoPath, workspaceRoot);
+  if (access.ok) return null;
+  if (access.kind === 'inaccessible') {
+    return {
+      code: 'REPO_PATH_INACCESSIBLE',
+      checkCode: 'REPO_CHECKOUT_INACCESSIBLE',
+      message: `Local checkout for "${alias}" is not accessible (${access.errno}). This may be caused by filesystem permissions or a workspace-scoped sandbox.`,
+      nextAction: 'Check filesystem permissions or re-run outside the sandbox with access to the linked checkout.'
+    };
+  }
+  if (access.kind === 'missing' && access.outsideWorkspace) {
+    return {
+      code: 'REPO_PATH_NOT_FOUND',
+      checkCode: 'MISSING_REPO_CHECKOUT',
+      message: `Local checkout for "${alias}" is missing or hidden from this environment (path is outside the workspace).`,
+      nextAction: `If running inside a workspace-scoped sandbox, re-run with access to the linked checkout; otherwise relink with "c4ad repo relink ${alias} <path>".`
+    };
+  }
+  return {
+    code: 'REPO_PATH_NOT_FOUND',
+    checkCode: 'MISSING_REPO_CHECKOUT',
+    message: `Local checkout for "${alias}" is not linked or missing.`,
+    nextAction: `Relink with "c4ad repo relink ${alias} <path>".`
+  };
+}
+
 function matchesPathFilter(filePath: string, filter: string): boolean {
   const normFile = filePath.replace(/^\/+/, '').replace(/\/+$/, '');
   const normFilter = filter.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
@@ -830,12 +868,13 @@ export function diffSync(
 
   const localState = readLocalState(workspaceRoot);
   const repoPath = localState.repos[repoPlan.alias]?.localPath;
-  if (!repoPath || !fs.existsSync(repoPath)) {
+  const unavailable = describeUnavailableCheckout(repoPlan.alias, repoPath, workspaceRoot);
+  if (unavailable || !repoPath) {
     throw new ArchdiffError(
-      'REPO_PATH_NOT_FOUND',
-      `Local checkout for "${repoPlan.alias}" is not linked or missing.`,
+      unavailable?.code ?? 'REPO_PATH_NOT_FOUND',
+      unavailable?.message ?? `Local checkout for "${repoPlan.alias}" is not linked or missing.`,
       EXIT_CODES.BLOCKED_OR_STALE,
-      `Relink with "c4ad repo relink ${repoPlan.alias} <path>".`
+      unavailable?.nextAction ?? `Relink with "c4ad repo relink ${repoPlan.alias} <path>".`
     );
   }
 
@@ -910,6 +949,8 @@ export function readSync(
     repo?: string;
     path?: string;
     tree?: boolean;
+    depth?: number;
+    dirsOnly?: boolean;
     doc?: string;
     startLine?: number;
     maxLines?: number;
@@ -987,12 +1028,13 @@ export function readSync(
 
   const localState = readLocalState(workspaceRoot);
   const repoPath = localState.repos[repoPlan.alias]?.localPath;
-  if (!repoPath || !fs.existsSync(repoPath)) {
+  const unavailable = describeUnavailableCheckout(repoPlan.alias, repoPath, workspaceRoot);
+  if (unavailable || !repoPath) {
     throw new ArchdiffError(
-      'REPO_PATH_NOT_FOUND',
-      `Local checkout for "${repoPlan.alias}" is missing.`,
+      unavailable?.code ?? 'REPO_PATH_NOT_FOUND',
+      unavailable?.message ?? `Local checkout for "${repoPlan.alias}" is missing.`,
       EXIT_CODES.BLOCKED_OR_STALE,
-      `Relink with "c4ad repo relink ${repoPlan.alias} <path>".`
+      unavailable?.nextAction ?? `Relink with "c4ad repo relink ${repoPlan.alias} <path>".`
     );
   }
 
@@ -1004,18 +1046,24 @@ export function readSync(
     );
   }
 
-  if (options.tree || !options.path) {
-    const entries = listTreeAtSha(repoPath, repoPlan.toSha, options.path);
+  if (options.tree || options.dirsOnly || options.depth !== undefined || !options.path) {
+    const entries = listTreeAtSha(repoPath, repoPlan.toSha, options.path, {
+      depth: options.depth,
+      dirsOnly: options.dirsOnly
+    });
     const start = options.cursor === undefined ? 0 : Number(/^(\d+):0$/.exec(options.cursor)?.[1]);
     if (options.cursor !== undefined && (!Number.isSafeInteger(start) || start >= entries.length)) {
       throw new ArchdiffError('INVALID_CURSOR', 'Invalid tree pagination cursor.', EXIT_CODES.INVALID_INPUT);
     }
-    const end = start + Math.min(500, Math.max(1, options.maxLines ?? 500));
+    const pageSize = Math.min(5000, Math.max(1, options.maxLines ?? 500));
+    const end = start + pageSize;
     return {
       runId,
       alias: repoPlan.alias,
       sha: repoPlan.toSha,
       subPath: options.path ?? '',
+      ...(options.depth !== undefined ? { depth: options.depth } : {}),
+      ...(options.dirsOnly ? { dirsOnly: true } : {}),
       totalEntries: entries.length,
       entries: entries.slice(start, end),
       truncated: entries.length > end,
@@ -1120,13 +1168,14 @@ function verifyPlanFreshness(workspaceRoot: string, plan: RunPlan): CheckDiagnos
 
   for (const repo of plan.repos) {
     const localPath = localState.repos[repo.alias]?.localPath;
-    if (!localPath || !fs.existsSync(localPath)) {
+    const unavailable = describeUnavailableCheckout(repo.alias, localPath, workspaceRoot);
+    if (unavailable || !localPath) {
       diagnostics.push({
         severity: 'error',
-        code: 'MISSING_REPO_CHECKOUT',
+        code: unavailable?.checkCode ?? 'MISSING_REPO_CHECKOUT',
         target: repo.alias,
-        message: `Local checkout for "${repo.alias}" is missing.`,
-        nextAction: `Relink with "c4ad repo relink ${repo.alias} <path>".`
+        message: unavailable?.message ?? `Local checkout for "${repo.alias}" is missing.`,
+        nextAction: unavailable?.nextAction ?? `Relink with "c4ad repo relink ${repo.alias} <path>".`
       });
       continue;
     }
@@ -1280,14 +1329,15 @@ function resolveAndVerifyEvidenceRef(
       };
     }
     const localPath = localState.repos[repo.alias]?.localPath;
-    if (!localPath || !fs.existsSync(localPath)) {
+    const unavailable = describeUnavailableCheckout(repo.alias, localPath, workspaceRoot);
+    if (unavailable || !localPath) {
       return {
         diagnostic: {
           severity: 'error',
-          code: 'MISSING_REPO_CHECKOUT',
+          code: unavailable?.checkCode ?? 'MISSING_REPO_CHECKOUT',
           target: repo.alias,
-          message: `Local checkout for "${repo.alias}" is missing.`,
-          nextAction: `Relink with "c4ad repo relink ${repo.alias} <path>".`
+          message: unavailable?.message ?? `Local checkout for "${repo.alias}" is missing.`,
+          nextAction: unavailable?.nextAction ?? `Relink with "c4ad repo relink ${repo.alias} <path>".`
         }
       };
     }
@@ -1322,14 +1372,15 @@ function resolveAndVerifyEvidenceRef(
       };
     }
     const localPath = localState.repos[repo.alias]?.localPath;
-    if (!localPath || !fs.existsSync(localPath)) {
+    const unavailable = describeUnavailableCheckout(repo.alias, localPath, workspaceRoot);
+    if (unavailable || !localPath) {
       return {
         diagnostic: {
           severity: 'error',
-          code: 'MISSING_REPO_CHECKOUT',
+          code: unavailable?.checkCode ?? 'MISSING_REPO_CHECKOUT',
           target: repo.alias,
-          message: `Local checkout for "${repo.alias}" is missing.`,
-          nextAction: `Relink with "c4ad repo relink ${repo.alias} <path>".`
+          message: unavailable?.message ?? `Local checkout for "${repo.alias}" is missing.`,
+          nextAction: unavailable?.nextAction ?? `Relink with "c4ad repo relink ${repo.alias} <path>".`
         }
       };
     }
@@ -1437,11 +1488,173 @@ const STALE_DIAGNOSTIC_CODES = new Set([
   'CORRUPT_DOC_SNAPSHOT',
   'STALE_STARTING_MODEL',
   'MISSING_REPO_CHECKOUT',
+  'REPO_CHECKOUT_INACCESSIBLE',
   'PINNED_COMMIT_MISSING',
   'PINNED_BASE_MISSING',
   'NON_FORWARD_RANGE',
   'MODEL_CHANGED_DURING_CHECK'
 ]);
+
+const CHECKOUT_DIAGNOSTIC_CODES = new Set([
+  'MISSING_REPO_CHECKOUT',
+  'REPO_CHECKOUT_INACCESSIBLE'
+]);
+
+export function buildDraftReportTemplate(
+  workspaceRoot: string,
+  runId: string,
+  options: { write?: boolean; force?: boolean } = {}
+): {
+  runId: string;
+  draftReportPath: string;
+  written: boolean;
+  template: ChangeBrief;
+} {
+  const plan = readRunPlan(workspaceRoot, runId);
+  const inputOutcomes: ChangeBrief['inputOutcomes'] = [
+    ...plan.repos.map((repo) => ({
+      inputType: 'repo' as const,
+      id: repo.alias,
+      status: 'updated' as const,
+      reason: '',
+      evidence: [{ kind: 'commit' as const, repo: repo.alias, sha: repo.toSha }]
+    })),
+    ...plan.docs.map((doc) => ({
+      inputType: 'doc' as const,
+      id: doc.path,
+      status: 'updated' as const,
+      reason: '',
+      evidence: [
+        {
+          kind: 'doc' as const,
+          path: doc.path,
+          sha256: doc.sha256 ?? doc.previousSha256 ?? ''
+        }
+      ]
+    }))
+  ];
+
+  const firstRepo = plan.repos[0];
+  const firstDoc = plan.docs[0];
+  const starterEvidence: EvidenceRef[] = firstRepo
+    ? firstRepo.changedFiles[0]
+      ? [{ kind: 'file', repo: firstRepo.alias, sha: firstRepo.toSha, path: firstRepo.changedFiles[0].path }]
+      : [{ kind: 'commit', repo: firstRepo.alias, sha: firstRepo.toSha }]
+    : firstDoc
+      ? [{ kind: 'doc', path: firstDoc.path, sha256: firstDoc.sha256 ?? firstDoc.previousSha256 ?? '' }]
+      : [];
+
+  const template: ChangeBrief = {
+    schemaVersion: 1,
+    runId: plan.runId,
+    generatedAt: new Date().toISOString(),
+    kind: plan.kind,
+    headline: '',
+    summary: '',
+    inputOutcomes,
+    findings: [
+      {
+        id: 'F1',
+        title: '',
+        kind:
+          plan.kind === 'bootstrap'
+            ? 'architecture-overview'
+            : plan.kind === 'docs-only'
+              ? 'rationale-update'
+              : 'behavior-change',
+        observedFacts: [''],
+        inferredImpact: [],
+        openQuestions: [],
+        affectedModelIds: [],
+        removedModelIds: [],
+        evidence: starterEvidence,
+        inspectTargets: []
+      }
+    ],
+    changedModelIds: {
+      added: [],
+      modified: [],
+      removed: []
+    },
+    suggestedMappings: [],
+    coverage: {
+      reviewedPaths: [],
+      limits: []
+    },
+    unknowns: [],
+    blockers: []
+  };
+
+  if (options.write) {
+    const draftFull = path.join(workspaceRoot, plan.draftReportPath);
+    if (fs.existsSync(draftFull) && !options.force) {
+      throw new ArchdiffError(
+        'DRAFT_REPORT_EXISTS',
+        `Draft report already exists at ${plan.draftReportPath}.`,
+        EXIT_CODES.INVALID_INPUT,
+        'Pass --force to overwrite the existing draft report.'
+      );
+    }
+    atomicWriteJson(draftFull, template);
+  }
+
+  return {
+    runId: plan.runId,
+    draftReportPath: plan.draftReportPath,
+    written: Boolean(options.write),
+    template
+  };
+}
+
+export function summarizeCheckError(
+  runId: string,
+  diagnostics: CheckDiagnostic[],
+  exitCode: ExitCode
+): { code: string; message: string; nextAction?: string } {
+  const errorDiags = diagnostics.filter((d) => d.severity === 'error');
+  const hasCheckout = errorDiags.some((d) => CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
+  const hasStale = errorDiags.some((d) => STALE_DIAGNOSTIC_CODES.has(d.code) && !CHECKOUT_DIAGNOSTIC_CODES.has(d.code));
+  const hasValidation = errorDiags.some((d) => !STALE_DIAGNOSTIC_CODES.has(d.code));
+
+  let code: string;
+  if ((hasCheckout || hasStale) && hasValidation) {
+    code = 'CHECK_FAILED_MULTIPLE';
+  } else if (hasCheckout && !hasStale) {
+    code = errorDiags.every((d) => d.code === 'REPO_CHECKOUT_INACCESSIBLE')
+      ? 'REPO_CHECKOUT_INACCESSIBLE'
+      : 'MISSING_REPO_CHECKOUT';
+  } else if (exitCode === EXIT_CODES.BLOCKED_OR_STALE) {
+    code = 'RUN_STALE';
+  } else {
+    code = 'VALIDATION_FAILED';
+  }
+
+  const uniqueCodes = [...new Set(errorDiags.map((d) => d.code))];
+  const shownCodes = uniqueCodes.slice(0, 5);
+  const codeSummary =
+    uniqueCodes.length > 5
+      ? `${shownCodes.join(', ')}, +${uniqueCodes.length - 5} more`
+      : shownCodes.join(', ');
+  const message = codeSummary
+    ? `Check failed for run ${runId} with ${diagnostics.length} diagnostic(s) [${codeSummary}].`
+    : `Check failed for run ${runId} with ${diagnostics.length} diagnostic(s).`;
+
+  const uniqueActions = [...new Set(errorDiags.map((d) => d.nextAction).filter((a): a is string => Boolean(a)))];
+  let nextAction: string | undefined;
+  if (uniqueActions.length > 0) {
+    const shownActions = uniqueActions.slice(0, 3).join(' ');
+    nextAction =
+      uniqueActions.length > 3
+        ? `${shownActions} (See data.diagnostics for all ${diagnostics.length} diagnostics.)`
+        : shownActions;
+  }
+
+  return {
+    code,
+    message,
+    ...(nextAction ? { nextAction } : {})
+  };
+}
 
 export function classifyCheckExitCode(ok: boolean, diagnostics: CheckDiagnostic[]): ExitCode {
   if (ok) return EXIT_CODES.OK;
@@ -1683,18 +1896,34 @@ export function checkSync(
         }
       }
     } catch (err) {
+      const detail =
+        err instanceof ZodError
+          ? err.errors.map((e) => `${e.path.join('.') || 'root'}: ${e.message}`).join('; ')
+          : err instanceof Error
+            ? err.message
+            : String(err);
       diagnostics.push({
         severity: 'error',
         code: 'INVALID_DRAFT_REPORT',
         target: plan.draftReportPath,
-        message: `Draft report failed schema validation: ${err instanceof Error ? err.message : String(err)}`,
-        nextAction: 'Fix draft-report.json to match ChangeBriefSchema.'
+        message: `Draft report failed schema validation: ${detail}`,
+        nextAction: `Fix draft-report.json to match ChangeBriefSchema (run "c4ad sync template ${runId}" for a starter skeleton).`
       });
     }
   }
 
-  const hasErrors = diagnostics.some((d) => d.severity === 'error');
-  const exitCode = classifyCheckExitCode(!hasErrors, diagnostics);
+  // Deduplicate repeated checkout availability diagnostics for the same repo across freshness + evidence checks.
+  const seenCheckoutKeys = new Set<string>();
+  const dedupedDiagnostics = diagnostics.filter((d) => {
+    if (!CHECKOUT_DIAGNOSTIC_CODES.has(d.code)) return true;
+    const key = `${d.code}:${d.target ?? ''}`;
+    if (seenCheckoutKeys.has(key)) return false;
+    seenCheckoutKeys.add(key);
+    return true;
+  });
+
+  const hasErrors = dedupedDiagnostics.some((d) => d.severity === 'error');
+  const exitCode = classifyCheckExitCode(!hasErrors, dedupedDiagnostics);
   const now = new Date().toISOString();
 
   const nextState: RunState = hasErrors
@@ -1704,7 +1933,7 @@ export function checkSync(
         updatedAt: now,
         checkedAt: null,
         hashes: null,
-        diagnostics
+        diagnostics: dedupedDiagnostics
       }
     : {
         ...state,
@@ -1718,7 +1947,7 @@ export function checkSync(
           reportHash: draftHash,
           stagedExportHash: stagedModelHash
         },
-        diagnostics
+        diagnostics: dedupedDiagnostics
       };
 
   atomicWriteJson(getRunStatePath(workspaceRoot, runId), nextState);
@@ -1727,7 +1956,7 @@ export function checkSync(
     ok: !hasErrors,
     exitCode,
     state: nextState,
-    diagnostics,
+    diagnostics: dedupedDiagnostics,
     brief: hasErrors ? undefined : brief
   };
 }
@@ -1870,11 +2099,19 @@ export function finishSync(
     // Re-verify plan freshness & exact checked hashes
     const freshness = verifyPlanFreshness(workspaceRoot, plan);
     if (freshness.length > 0) {
+      const errorCode = freshness.every((d) => d.code === 'REPO_CHECKOUT_INACCESSIBLE')
+        ? 'REPO_CHECKOUT_INACCESSIBLE'
+        : freshness.every((d) => CHECKOUT_DIAGNOSTIC_CODES.has(d.code))
+          ? 'MISSING_REPO_CHECKOUT'
+          : 'RUN_STALE';
+      const uniqueActions = [...new Set(freshness.map((d) => d.nextAction).filter((a): a is string => Boolean(a)))];
+      const nextAction =
+        uniqueActions.length > 0 ? uniqueActions.join(' ') : 'Re-plan with "c4ad sync plan".';
       throw new ArchdiffError(
-        'RUN_STALE',
-        `Run ${runId} became stale since planning: ${freshness.map((d) => d.message).join('; ')}`,
+        errorCode,
+        `Run ${runId} cannot be finished: ${freshness.map((d) => d.message).join('; ')}`,
         EXIT_CODES.BLOCKED_OR_STALE,
-        'Re-plan with "c4ad sync plan".'
+        nextAction
       );
     }
 

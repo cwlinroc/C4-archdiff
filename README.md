@@ -37,8 +37,8 @@ You can add your own directories without registering them. For design notes, `c4
 - `c4ad doc add <path>`, `doc list`
 - `c4ad status`, `c4ad doctor`
 - `c4ad sync plan [--repo <alias> ...] [--docs]`
-- `c4ad sync show <runId>`, `sync diff <runId> --repo <alias>`, `sync read <runId>`
-- `c4ad sync check <runId>`, `sync finish <runId>`
+- `c4ad sync show <runId>`, `sync diff <runId> --repo <alias>`, `sync read <runId> [--tree --depth <n> --dirs-only]`
+- `c4ad sync template <runId> [--write]`, `sync check <runId>`, `sync finish <runId>`
 - `c4ad migrate legacy <sourceDir> [--dest <dir>]`
 - `c4ad ui [--port <port>]`
 

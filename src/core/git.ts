@@ -53,9 +53,68 @@ export function isAncestor(repoPath: string, ancestorSha: string, descendantSha:
   }
 }
 
+export type LocalCheckoutCheckResult =
+  | { ok: true }
+  | { ok: false; kind: 'unlinked' }
+  | { ok: false; kind: 'inaccessible'; errno: string; outsideWorkspace: boolean }
+  | { ok: false; kind: 'missing'; errno?: string; outsideWorkspace: boolean };
+
+function isOutsideWorkspace(targetPath: string, workspaceRoot?: string): boolean {
+  if (!workspaceRoot) return false;
+  const rel = path.relative(path.resolve(workspaceRoot), path.resolve(targetPath));
+  return rel.startsWith('..') || path.isAbsolute(rel);
+}
+
+/**
+ * Checks whether a linked local repository checkout exists and is readable/traversable,
+ * distinguishing permission/sandbox errors (EACCES/EPERM) from missing directories.
+ */
+export function checkLocalRepoCheckout(
+  repoPath: string | null | undefined,
+  workspaceRoot?: string
+): LocalCheckoutCheckResult {
+  if (!repoPath) {
+    return { ok: false, kind: 'unlinked' };
+  }
+  const outsideWorkspace = isOutsideWorkspace(repoPath, workspaceRoot);
+  try {
+    const stat = fs.statSync(repoPath);
+    if (!stat.isDirectory()) {
+      return { ok: false, kind: 'missing', errno: 'ENOTDIR', outsideWorkspace };
+    }
+    fs.accessSync(repoPath, fs.constants.R_OK | fs.constants.X_OK);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+    }
+    return { ok: false, kind: 'missing', errno: code, outsideWorkspace };
+  }
+
+  try {
+    fs.accessSync(path.join(repoPath, '.git'), fs.constants.R_OK);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, kind: 'inaccessible', errno: code, outsideWorkspace };
+    }
+  }
+
+  return { ok: true };
+}
+
 export function verifyGitRoot(candidatePath: string): string {
   const resolved = path.resolve(candidatePath);
-  if (!fs.existsSync(resolved)) {
+  const access = checkLocalRepoCheckout(resolved);
+  if (!access.ok) {
+    if (access.kind === 'inaccessible') {
+      throw new ArchdiffError(
+        'REPO_PATH_INACCESSIBLE',
+        `Repository path is not accessible (${access.errno}): ${resolved}`,
+        EXIT_CODES.BLOCKED_OR_STALE,
+        'Check filesystem permissions or re-run outside a workspace-scoped sandbox with access to this path.'
+      );
+    }
     throw new ArchdiffError(
       'REPO_PATH_NOT_FOUND',
       `Repository path does not exist: ${resolved}`,
@@ -109,6 +168,7 @@ export interface RepoProbeResult {
     | 'in-sync'
     | 'forward-diff'
     | 'blocked-missing-repo'
+    | 'blocked-inaccessible-repo'
     | 'blocked-missing-base'
     | 'blocked-tracking-ahead'
     | 'blocked-diverged'
@@ -130,9 +190,32 @@ export interface RepoProbeResult {
 export function probeRepo(
   repoPath: string | null,
   configuredRef: string,
-  lastSyncedSha: string | null
+  lastSyncedSha: string | null,
+  workspaceRoot?: string
 ): RepoProbeResult {
-  if (!repoPath || !fs.existsSync(repoPath) || !tryRunGit(repoPath, ['rev-parse', '--is-inside-work-tree'])) {
+  const access = checkLocalRepoCheckout(repoPath, workspaceRoot);
+  if (!access.ok && access.kind === 'inaccessible') {
+    return {
+      state: 'blocked-inaccessible-repo',
+      branch: null,
+      localHeadSha: null,
+      targetRef: configuredRef,
+      targetSha: null,
+      upstreamRef: null,
+      upstreamSha: null,
+      localHeadBehindUpstream: 0,
+      dirtyFilesCount: 0,
+      commits: [],
+      changedFiles: [],
+      diffStat: '',
+      nextAction: 'Check filesystem permissions or re-run outside a workspace-scoped sandbox with access to the linked checkout.'
+    };
+  }
+  if (!repoPath || !access.ok || !tryRunGit(repoPath, ['rev-parse', '--is-inside-work-tree'])) {
+    const nextAction =
+      !access.ok && access.kind === 'missing' && access.outsideWorkspace
+        ? 'If running inside a workspace-scoped sandbox, re-run with access to the linked checkout; otherwise relink with "c4ad repo relink <alias> <path>".'
+        : 'Link or relink the local checkout with "c4ad repo relink <alias> <path>".';
     return {
       state: 'blocked-missing-repo',
       branch: null,
@@ -146,7 +229,7 @@ export function probeRepo(
       commits: [],
       changedFiles: [],
       diffStat: '',
-      nextAction: 'Link or relink the local checkout with "c4ad repo relink <alias> <path>".'
+      nextAction
     };
   }
 
@@ -376,15 +459,25 @@ export function probeRepo(
 export function listTreeAtSha(
   repoPath: string,
   sha: string,
-  subPath?: string
+  subPath?: string,
+  options: { depth?: number; dirsOnly?: boolean } = {}
 ): Array<{ mode: string; type: string; sha: string; path: string }> {
-  const args = ['--literal-pathspecs', 'ls-tree', '-r', '-z', sha];
-  if (subPath) {
-    args.push('--', subPath);
+  const normalizedSubPath = subPath?.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '');
+  const effectiveSubPath = normalizedSubPath && normalizedSubPath !== '.' ? normalizedSubPath : undefined;
+
+  const args = ['--literal-pathspecs', 'ls-tree', '-r'];
+  if (options.dirsOnly) {
+    args.push('-d');
+  } else if (options.depth !== undefined) {
+    args.push('-t');
+  }
+  args.push('-z', sha);
+  if (effectiveSubPath) {
+    args.push('--', effectiveSubPath);
   }
   const raw = runGitRaw(repoPath, args);
   if (!raw) return [];
-  return raw
+  const entries = raw
     .split('\0')
     .filter(Boolean)
     .map((line) => {
@@ -398,6 +491,31 @@ export function listTreeAtSha(
         path: filePath
       };
     });
+
+  if (options.depth === undefined && !options.dirsOnly) {
+    return entries;
+  }
+
+  return entries.filter((entry) => {
+    if (effectiveSubPath) {
+      if (entry.path === effectiveSubPath) {
+        return entry.type !== 'tree';
+      }
+      if (!entry.path.startsWith(`${effectiveSubPath}/`)) {
+        return false;
+      }
+      if (options.depth !== undefined) {
+        const relDepth = entry.path.slice(effectiveSubPath.length + 1).split('/').length;
+        return relDepth <= options.depth;
+      }
+      return true;
+    }
+    if (options.depth !== undefined) {
+      const relDepth = entry.path.split('/').length;
+      return relDepth <= options.depth;
+    }
+    return true;
+  });
 }
 
 function splitLinesPreservingNewlines(raw: string): string[] {

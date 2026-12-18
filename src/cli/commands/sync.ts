@@ -1,15 +1,16 @@
 import { InvalidArgumentError, type Command } from 'commander';
 import {
+  buildDraftReportTemplate,
   checkSync,
   diffSync,
   finishSync,
   planSync,
   readSync,
-  showSync
+  showSync,
+  summarizeCheckError
 } from '../../core/sync.js';
 import { findWorkspaceRoot } from '../../core/workspace.js';
-import { EXIT_CODES } from '../../schemas/index.js';
-import { handleCliError, printJsonResult, printJsonSuccess } from '../output.js';
+import { handleCliError, printJsonResult, printJsonSuccess, writeStreamAndDrain } from '../output.js';
 
 function collectValues(val: string, prev: string[]): string[] {
   return [...prev, val];
@@ -192,9 +193,11 @@ export function registerSyncCommands(program: Command): void {
     .option('--repo <alias>', 'Repository alias in the run')
     .option('--path <file>', 'File or directory path inside the repository')
     .option('--tree', 'List repository file tree at pinned SHA')
+    .option('--depth <n>', 'Max directory depth when listing tree entries', parsePositiveIntOption)
+    .option('--dirs-only', 'List directories only when listing tree entries')
     .option('--doc <relPath>', 'Read snapshotted document from docs/context/')
     .option('--start-line <n>', '1-based starting line', parsePositiveIntOption)
-    .option('--max-lines <n>', 'Max file lines or tree entries to read', parsePositiveIntOption)
+    .option('--max-lines <n>', 'Max file lines or tree entries to read (tree default: 500, max: 5000)', parsePositiveIntOption)
     .option('--max-bytes <n>', 'Max file bytes to read', parsePositiveIntOption)
     .option('--cursor <cursor>', 'Continuation cursor returned by a previous truncated page')
     .action(
@@ -204,6 +207,8 @@ export function registerSyncCommands(program: Command): void {
           repo?: string;
           path?: string;
           tree?: boolean;
+          depth?: number;
+          dirsOnly?: boolean;
           doc?: string;
           startLine?: number;
           maxLines?: number;
@@ -221,7 +226,7 @@ export function registerSyncCommands(program: Command): void {
             return;
           }
 
-          if ('entries' in result && result.entries) {
+          if ('entries' in result) {
             for (const entry of result.entries) {
               console.log(`${entry.type}\t${entry.path}`);
             }
@@ -232,7 +237,7 @@ export function registerSyncCommands(program: Command): void {
             if (result.content) {
               process.stdout.write(result.content);
             }
-            if ('truncated' in result && result.truncated) {
+            if ('nextStartLine' in result && result.truncated) {
               if (result.nextStartLine !== null) {
                 console.error(
                   `\n[truncated after ${result.returnedLines} line(s) (${result.returnedBytes} bytes); pass --start-line ${result.nextStartLine} or --cursor ${result.nextCursor} to continue]`
@@ -251,6 +256,35 @@ export function registerSyncCommands(program: Command): void {
     );
 
   sync
+    .command('template <runId>')
+    .description('Generate a starter draft-report.json skeleton for a planned run')
+    .option('--write', 'Write the starter template to the run draftReportPath')
+    .option('--force', 'Overwrite an existing draft-report.json when used with --write')
+    .action(async (runId: string, opts: { write?: boolean; force?: boolean }) => {
+      const globalOpts = program.opts<{ workspace?: string; json?: boolean }>();
+      const jsonMode = Boolean(globalOpts.json);
+      try {
+        const root = findWorkspaceRoot(process.cwd(), globalOpts.workspace);
+        const result = buildDraftReportTemplate(root, runId, {
+          write: Boolean(opts.write),
+          force: Boolean(opts.force)
+        });
+        if (jsonMode) {
+          await printJsonSuccess('sync template', result);
+          return;
+        }
+
+        if (result.written) {
+          console.log(`Wrote starter draft report template to ${result.draftReportPath}`);
+        } else {
+          await writeStreamAndDrain(process.stdout, `${JSON.stringify(result.template, null, 2)}\n`);
+        }
+      } catch (err) {
+        await handleCliError('sync template', err, jsonMode);
+      }
+    });
+
+  sync
     .command('check <runId>')
     .description('Validate LikeC4 model, staged export, draft brief, and traceability rules')
     .action(async (runId: string) => {
@@ -265,13 +299,7 @@ export function registerSyncCommands(program: Command): void {
             'sync check',
             result,
             exitCode,
-            result.ok
-              ? undefined
-              : {
-                  code: exitCode === EXIT_CODES.BLOCKED_OR_STALE ? 'RUN_STALE' : 'VALIDATION_FAILED',
-                  message: `Check failed for run ${runId} with ${result.diagnostics.length} diagnostic(s).`,
-                  nextAction: result.diagnostics.find((d) => d.nextAction)?.nextAction
-                }
+            result.ok ? undefined : summarizeCheckError(runId, result.diagnostics, exitCode)
           );
           return;
         }
